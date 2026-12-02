@@ -68,6 +68,8 @@ If you would like to contribute a new translation:
 
 <img src="https://raw.githubusercontent.com/timmaurice/lovelace-nina-dwd-card/main/image.png" alt="NINA and DWD Warnings Card Screenshot" width="500">
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Installation
 
 ### Marketplace or HACS (Recommended)
@@ -88,6 +90,8 @@ This card is in the default catalog. From Home Assistant 2026.11, find it under 
 You can now add the card to your dashboard.
 
 </details>
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Configuration
 
