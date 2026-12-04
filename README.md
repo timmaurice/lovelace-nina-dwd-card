@@ -187,6 +187,8 @@ tap_action:
   navigation_path: '#warning-popup'
 ```
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Development
 
 <details>
@@ -227,6 +229,8 @@ tap_action:
     test user on first start and runs the Playwright specs. The same steps run in CI (`e2e` job).
 
 </details>
+
+<!-- ha-marketplace:exclude-end -->
 
 ---
 
