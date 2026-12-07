@@ -47,3 +47,9 @@ updates:
       interval: 'weekly'
     cooldown:
       default-days: 7
+    # HA ships a patch release almost every week; for the test container
+    # the monthly release (2026.12.0, 2027.1.0, …) is enough.
+    ignore:
+      - dependency-name: 'homeassistant/home-assistant'
+        update-types:
+          - 'version-update:semver-patch'
