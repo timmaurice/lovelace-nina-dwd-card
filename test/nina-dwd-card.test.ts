@@ -98,6 +98,24 @@ describe('NinaDwdCard', () => {
     it('puts the warning that started last first with newest', async () => {
       expect(await render('newest')).toEqual(['FROST', 'STARKEM GEWITTER', 'STURMBÖEN', 'ORKANBÖEN']);
     });
+
+    it('keeps the most severe warnings within max_warnings with newest', async () => {
+      hass.states['binary_sensor.nina_warnung_1'] = {
+        state: 'on',
+        attributes: { id: 'flood', headline: 'HOCHWASSER', severity: 'Extreme', start: hoursFromNow(-48) },
+      };
+      for (let i = 2; i <= 6; i++) {
+        hass.states[`binary_sensor.nina_warnung_${i}`] = {
+          state: 'on',
+          attributes: { id: `minor${i}`, headline: `Meldung ${i}`, severity: 'Minor', start: hoursFromNow(-i / 60) },
+        };
+      }
+      element.hass = hass;
+      element.setConfig({ ...config, sort_by: 'newest', max_warnings: 5 });
+      await element.updateComplete;
+      const headlines = Array.from(element.shadowRoot!.querySelectorAll('.headline')).map((h) => h.textContent?.trim());
+      expect(headlines).toEqual(['Meldung 2', 'Meldung 3', 'Meldung 4', 'Meldung 5', 'HOCHWASSER']);
+    });
   });
 
   describe('Initialization and Configuration', () => {

@@ -1432,18 +1432,20 @@ export class NinaDwdCard extends LitElement {
     const bySeverity = (a: NinaWarning | DwdWarning, b: NinaWarning | DwdWarning): number =>
       this._getSeverityScore(b) - this._getSeverityScore(a);
     const startOf = (w: NinaWarning | DwdWarning): number => new Date(w.start).getTime() || 0;
-    let processed = processedWarnings
-      .sort(this._config.sort_by === 'newest' ? (a, b) => startOf(b) - startOf(a) || bySeverity(a, b) : bySeverity)
-      .filter((warning) => {
-        if (!this._config.hide_on_level_below) return true;
-        const score = this._getSeverityScore(warning);
-        // A NINA warning without a recognised severity is never hidden: it is not known to be minor.
-        if (score === 0 && !('level' in warning)) return true;
-        return score >= (this._config.hide_on_level_below ?? 0);
-      });
+    // Severity decides which warnings make the max_warnings cut; sort_by only orders the kept ones.
+    let processed = processedWarnings.sort(bySeverity).filter((warning) => {
+      if (!this._config.hide_on_level_below) return true;
+      const score = this._getSeverityScore(warning);
+      // A NINA warning without a recognised severity is never hidden: it is not known to be minor.
+      if (score === 0 && !('level' in warning)) return true;
+      return score >= (this._config.hide_on_level_below ?? 0);
+    });
 
     if (this._config.max_warnings) {
       processed = processed.slice(0, this._config.max_warnings);
+    }
+    if (this._config.sort_by === 'newest') {
+      processed.sort((a, b) => startOf(b) - startOf(a) || bySeverity(a, b));
     }
 
     return processed;
