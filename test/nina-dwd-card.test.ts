@@ -116,6 +116,21 @@ describe('NinaDwdCard', () => {
       const headlines = Array.from(element.shadowRoot!.querySelectorAll('.headline')).map((h) => h.textContent?.trim());
       expect(headlines).toEqual(['Meldung 2', 'Meldung 3', 'Meldung 4', 'Meldung 5', 'HOCHWASSER']);
     });
+
+    it('drops the oldest of equally severe warnings beyond max_warnings with newest', async () => {
+      // Slot 1 holds the oldest warning, so the order the slots are read in would keep it.
+      for (let i = 1; i <= 6; i++) {
+        hass.states[`binary_sensor.nina_warnung_${i}`] = {
+          state: 'on',
+          attributes: { id: `w${i}`, headline: `Meldung ${i}`, severity: 'Moderate', start: hoursFromNow(i - 7) },
+        };
+      }
+      element.hass = hass;
+      element.setConfig({ ...config, sort_by: 'newest', max_warnings: 5 });
+      await element.updateComplete;
+      const headlines = Array.from(element.shadowRoot!.querySelectorAll('.headline')).map((h) => h.textContent?.trim());
+      expect(headlines).toEqual(['Meldung 6', 'Meldung 5', 'Meldung 4', 'Meldung 3', 'Meldung 2']);
+    });
   });
 
   describe('Initialization and Configuration', () => {
