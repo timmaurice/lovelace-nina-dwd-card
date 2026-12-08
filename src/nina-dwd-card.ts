@@ -324,7 +324,8 @@ export class NinaDwdCard extends LitElement {
         }
       }
 
-      if (this._seen.has(key)) {
+      const seenKey = this._getSeenKey(warning);
+      if (this._seen.has(seenKey)) {
         return html`
           ${index > 0 ? html`<hr />` : ''}
           <button
@@ -332,7 +333,7 @@ export class NinaDwdCard extends LitElement {
             class="seen-line"
             style="color: ${this._getWarningColor(warning)}"
             aria-label=${localize(this.hass, 'card.show_again', { headline })}
-            @click=${() => this._toggleSeen(key)}
+            @click=${() => this._toggleSeen(seenKey)}
           >
             <ha-icon icon=${this._getWarningIcon(warning)}></ha-icon>
             <span class="seen-headline">${headline}</span>
@@ -1027,7 +1028,7 @@ export class NinaDwdCard extends LitElement {
         <ha-icon-button
           class="seen-button"
           .label=${localize(this.hass, 'card.mark_seen', { headline: this._getDisplayHeadline(warning) })}
-          @click=${() => this._toggleSeen(this._getWarningKey(warning))}
+          @click=${() => this._toggleSeen(this._getSeenKey(warning))}
           ><ha-icon icon="mdi:eye-check-outline"></ha-icon
         ></ha-icon-button>
         <ha-icon-button
@@ -1431,8 +1432,10 @@ export class NinaDwdCard extends LitElement {
     const bySeverity = (a: NinaWarning | DwdWarning, b: NinaWarning | DwdWarning): number =>
       this._getSeverityScore(b) - this._getSeverityScore(a);
     const startOf = (w: NinaWarning | DwdWarning): number => new Date(w.start).getTime() || 0;
+    const newest = this._config.sort_by === 'newest';
+    // Severity decides which warnings make the max_warnings cut (ties: newest first); sort_by only orders the kept ones.
     let processed = processedWarnings
-      .sort(this._config.sort_by === 'newest' ? (a, b) => startOf(b) - startOf(a) || bySeverity(a, b) : bySeverity)
+      .sort((a, b) => bySeverity(a, b) || (newest ? startOf(b) - startOf(a) : 0))
       .filter((warning) => {
         if (!this._config.hide_on_level_below) return true;
         const score = this._getSeverityScore(warning);
@@ -1443,6 +1446,9 @@ export class NinaDwdCard extends LitElement {
 
     if (this._config.max_warnings) {
       processed = processed.slice(0, this._config.max_warnings);
+    }
+    if (newest) {
+      processed.sort((a, b) => startOf(b) - startOf(a) || bySeverity(a, b));
     }
 
     return processed;
@@ -1680,6 +1686,11 @@ export class NinaDwdCard extends LitElement {
   private _getWarningKey(warning: NinaWarning | DwdWarning): string {
     // Use a combination of properties to create a unique key for translation caching
     return `${warning.headline || ''}|${warning.description || ''}|${warning.instruction || ''}`;
+  }
+
+  /** The start is part of the key: DWD reuses template texts, so a new warning can repeat an old one's text. */
+  private _getSeenKey(warning: NinaWarning | DwdWarning): string {
+    return `${this._getWarningKey(warning)}|${warning.start ?? ''}`;
   }
 
   private _getWarningIcon(warning: NinaWarning | DwdWarning): string {
