@@ -2051,7 +2051,8 @@ describe('NinaDwdCard', () => {
   describe('mark as seen', () => {
     afterEach(() => localStorage.clear());
 
-    const render = async (card: NinaDwdCard) => {
+    const lastHour = hoursFromNow(-1);
+    const render = async (card: NinaDwdCard, start = lastHour) => {
       hass.states['binary_sensor.nina_warnung_1'] = {
         state: 'on',
         attributes: {
@@ -2059,7 +2060,7 @@ describe('NinaDwdCard', () => {
           headline: 'Sturmböen',
           description: 'Es treten Sturmböen auf.',
           severity: 'Moderate',
-          start: hoursFromNow(-1),
+          start,
         },
       };
       card.hass = hass;
@@ -2080,6 +2081,19 @@ describe('NinaDwdCard', () => {
       const reloadedRoot = await render(reloaded);
       expect(reloadedRoot.querySelector('.seen-line')).not.toBeNull();
       reloaded.remove();
+    });
+
+    it('shows a new warning with the same text in full', async () => {
+      const root = await render(element);
+      root.querySelector<HTMLElement>('.seen-button')!.click();
+      await element.updateComplete;
+
+      const later = document.createElement('nina-dwd-card') as NinaDwdCard;
+      document.body.appendChild(later);
+      const laterRoot = await render(later, hoursFromNow(-0.1));
+      expect(laterRoot.querySelector('.seen-line')).toBeNull();
+      expect(laterRoot.querySelector('.warning .description')?.textContent).toContain('Es treten Sturmböen auf.');
+      later.remove();
     });
 
     it('unfolds the warning when the line is tapped', async () => {

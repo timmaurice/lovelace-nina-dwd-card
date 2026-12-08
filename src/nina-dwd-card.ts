@@ -324,7 +324,8 @@ export class NinaDwdCard extends LitElement {
         }
       }
 
-      if (this._seen.has(key)) {
+      const seenKey = this._getSeenKey(warning);
+      if (this._seen.has(seenKey)) {
         return html`
           ${index > 0 ? html`<hr />` : ''}
           <button
@@ -332,7 +333,7 @@ export class NinaDwdCard extends LitElement {
             class="seen-line"
             style="color: ${this._getWarningColor(warning)}"
             aria-label=${localize(this.hass, 'card.show_again', { headline })}
-            @click=${() => this._toggleSeen(key)}
+            @click=${() => this._toggleSeen(seenKey)}
           >
             <ha-icon icon=${this._getWarningIcon(warning)}></ha-icon>
             <span class="seen-headline">${headline}</span>
@@ -1027,7 +1028,7 @@ export class NinaDwdCard extends LitElement {
         <ha-icon-button
           class="seen-button"
           .label=${localize(this.hass, 'card.mark_seen', { headline: this._getDisplayHeadline(warning) })}
-          @click=${() => this._toggleSeen(this._getWarningKey(warning))}
+          @click=${() => this._toggleSeen(this._getSeenKey(warning))}
           ><ha-icon icon="mdi:eye-check-outline"></ha-icon
         ></ha-icon-button>
         <ha-icon-button
@@ -1680,6 +1681,11 @@ export class NinaDwdCard extends LitElement {
   private _getWarningKey(warning: NinaWarning | DwdWarning): string {
     // Use a combination of properties to create a unique key for translation caching
     return `${warning.headline || ''}|${warning.description || ''}|${warning.instruction || ''}`;
+  }
+
+  /** The start is part of the key: DWD reuses template texts, so a new warning can repeat an old one's text. */
+  private _getSeenKey(warning: NinaWarning | DwdWarning): string {
+    return `${this._getWarningKey(warning)}|${warning.start ?? ''}`;
   }
 
   private _getWarningIcon(warning: NinaWarning | DwdWarning): string {
