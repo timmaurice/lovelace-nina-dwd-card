@@ -68,6 +68,8 @@ If you would like to contribute a new translation:
 
 <img src="https://raw.githubusercontent.com/timmaurice/lovelace-nina-dwd-card/main/image.png" alt="NINA and DWD Warnings Card Screenshot" width="500">
 
+https://github.com/user-attachments/assets/40e838be-c7ba-4726-92b1-018418bba779
+
 <!-- ha-marketplace:exclude-start -->
 
 ## Installation
