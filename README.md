@@ -17,11 +17,11 @@ A custom Lovelace card for Home Assistant to display warnings from NINA (Notfall
 - Color-coded headlines based on warning severity/level.
 - Intelligently deduplicates warnings:
   - Prioritizes the original DWD alert over NINA rebroadcasts.
-  - Merges identical warnings (same headline, description, instruction) with different time ranges into a single entry with the earliest start and latest end time.
+  - Merges identical warnings (same headline, description, instruction) into a single entry with the earliest start and latest end time, if their time ranges overlap or touch.
 - Automatically sorts warnings by severity, displaying the most critical alerts first.
 - Formats warning start and end times for readability, with the date spelled out for warnings outside the current week.
 - Hides warnings that have already ended, without waiting for the next integration poll.
-- Shows a "No Warnings" message when no active warnings are present.
+- Shows a "No Warnings" message when no active warnings are present, and a grey "Warning data unavailable" when a configured NINA area or DWD device cannot be read.
 - Displays sender information and a direct link to the official warning page on BUND.DE for NINA warnings.
 - Lets you fold a warning you have read to a single line with the eye icon in its footer. A tap on the line unfolds it again. Each device remembers this on its own, and a new warning always shows in full.
 - Designed to be fully customizable through the visual editor.
@@ -119,7 +119,7 @@ You can now add the card to your dashboard.
 | `suppress_warning_text`     | boolean        | `false`      | Removes \"Amtliche (Unwetter)warnung vor\" and \"VORABINFORMATION UNWETTER vor\" from the headline.                         |
 | `description_max_length`    | number         | `(none)`     | The maximum number of characters to display in the warning description.                                                     |
 | `font_size`                 | number         | `(none)`     | The font size for the card content in pixels.                                                                               |
-| `hide_when_no_warnings`     | boolean        | `false`      | Hides the entire card when there are no active warnings. The card remains visible in edit mode.                             |
+| `hide_when_no_warnings`     | boolean        | `false`      | Hides the card when there are no active warnings, except in edit mode or while a source cannot be read.                     |
 | `hide_expired`              | boolean        | `true`       | Hides warnings whose end time has passed, and drops them the moment they expire instead of waiting for the next poll.       |
 | `sort_by`                   | string         | `severity`   | Order of the warnings: `severity` (most severe first) or `newest` (latest start first).                                     |
 | `theme_mode`                | string         | `auto`       | Overrides the card's theme mode. Options: `auto`, `light`, `dark`.                                                          |

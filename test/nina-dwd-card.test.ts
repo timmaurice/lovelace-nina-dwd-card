@@ -43,6 +43,16 @@ const createMockHass = (): HomeAssistant =>
     },
   }) as unknown as HomeAssistant;
 
+/** Quiet sources: every configured one can be read and none holds a warning. */
+const addQuietSources = (hass: HomeAssistant): void => {
+  hass.states['binary_sensor.nina_warnung_1'] = { state: 'off', attributes: {} };
+  for (const kind of ['current', 'advance']) {
+    const id = `sensor.berlin_${kind}_warning_level`;
+    hass.entities[id] = { entity_id: id, device_id: 'mock-dwd-device' };
+    hass.states[id] = { state: '0', attributes: { warning_count: 0 } };
+  }
+};
+
 /** A timestamp relative to now, for warnings that must not count as expired. */
 const hoursFromNow = (hours: number): string => new Date(Date.now() + hours * 3_600_000).toISOString();
 
@@ -219,6 +229,7 @@ describe('NinaDwdCard', () => {
     });
 
     it('should render "No Warnings" when no entities are on', async () => {
+      addQuietSources(hass);
       element.hass = hass;
       element.setConfig(config);
       await element.updateComplete;
@@ -229,7 +240,7 @@ describe('NinaDwdCard', () => {
 
     it('should not render anything when hide_when_no_warnings is true and there are no warnings', async () => {
       config.hide_when_no_warnings = true;
-      // The default config has no active warnings
+      addQuietSources(hass);
       element.hass = hass;
       element.setConfig(config);
       await element.updateComplete;
@@ -240,6 +251,7 @@ describe('NinaDwdCard', () => {
     it('should render with reduced opacity in edit mode when it would otherwise be hidden', async () => {
       config.hide_when_no_warnings = true;
       element.editMode = true; // Set edit mode directly
+      addQuietSources(hass);
 
       element.hass = hass;
       element.setConfig(config);
@@ -248,6 +260,56 @@ describe('NinaDwdCard', () => {
       const card = element.shadowRoot?.querySelector<HaCard>('ha-card');
       expect(card).not.toBeNull();
       expect(card?.style.opacity).toBe('0.5');
+    });
+
+    describe('when a source cannot be read', () => {
+      const setState = (id: string, state: string) => (hass.states[id] = { state, attributes: {} });
+      const mount = async (overrides: Partial<NinaDwdCardConfig> = {}) => {
+        element.hass = hass;
+        element.setConfig({ ...config, ...overrides });
+        await element.updateComplete;
+        return [...(element.shadowRoot?.querySelectorAll<HTMLElement>('.no-warnings') ?? [])];
+      };
+
+      beforeEach(() => addQuietSources(hass));
+
+      it.each<[string, () => void, Partial<NinaDwdCardConfig>]>([
+        ['a DWD sensor is unavailable', () => setState('sensor.berlin_current_warning_level', 'unavailable'), {}],
+        ['a DWD sensor has no state', () => delete hass.states['sensor.berlin_advance_warning_level'], {}],
+        ['the DWD device is gone', () => undefined, { dwd_device: 'deleted-device' }],
+        ['no entity matches a NINA prefix', () => undefined, { nina_entity_prefix: 'binary_sensor.nina_warnugn' }],
+        ['all NINA slots are unavailable', () => setState('binary_sensor.nina_warnung_1', 'unavailable'), {}],
+      ])('should say so instead of "No Warnings" and stay visible: %s', async (_, breakSource, overrides) => {
+        breakSource();
+        const lines = await mount({ ...overrides, hide_when_no_warnings: true });
+
+        expect(lines.map((line) => line.textContent?.trim())).toEqual(['Warning data unavailable']);
+        expect(lines[0].getAttribute('style')).toContain('#5f6368');
+        expect(element.getCardSize()).toBeGreaterThan(0);
+      });
+
+      it('should show the warnings of the other source as well', async () => {
+        setState('sensor.berlin_current_warning_level', 'unavailable');
+        hass.states['binary_sensor.nina_warnung_1'] = {
+          state: 'on',
+          attributes: { headline: 'Hochwasser', severity: 'Severe', start: hoursFromNow(-1) },
+        };
+
+        const lines = await mount();
+
+        expect(element.shadowRoot?.querySelectorAll('.warning')).toHaveLength(1);
+        expect(lines.map((line) => line.textContent?.trim())).toEqual(['Warning data unavailable']);
+      });
+
+      it('should not miss what the user left out', async () => {
+        delete hass.entities['sensor.berlin_advance_warning_level'];
+        delete hass.states['sensor.berlin_advance_warning_level'];
+        setState('binary_sensor.nina_warnung_2', 'unavailable');
+
+        expect((await mount()).map((line) => line.textContent?.trim())).toEqual(['No Warnings']);
+        const dwdOnly = await mount({ nina_entity_prefix: undefined });
+        expect(dwdOnly.map((line) => line.textContent?.trim())).toEqual(['No Warnings']);
+      });
     });
 
     it('should render a NINA warning', async () => {
@@ -812,6 +874,32 @@ describe('NinaDwdCard', () => {
       expect(headlines).toContain('A DWD warning with an array headline.');
     });
 
+    it.each(['', null])('should still render the DWD warnings after one with the headline %j', async (headline) => {
+      addQuietSources(hass);
+      hass.states['sensor.berlin_current_warning_level'] = {
+        state: '3',
+        attributes: {
+          warning_count: 2,
+          warning_1_headline: headline,
+          warning_1_description: 'Es tritt leichter Frost auf.',
+          warning_1_level: 1,
+          warning_1_start: hoursFromNow(-1),
+          warning_2_headline: 'UNWETTERWARNUNG vor ORKANBÖEN',
+          warning_2_level: 3,
+          warning_2_start: hoursFromNow(-1),
+        },
+      };
+
+      element.hass = hass;
+      element.setConfig(config);
+      await element.updateComplete;
+
+      const headlines = [...(element.shadowRoot?.querySelectorAll('.headline') ?? [])].map((h) =>
+        h.textContent?.trim(),
+      );
+      expect(headlines).toEqual(['UNWETTERWARNUNG vor ORKANBÖEN', 'Es tritt leichter Frost auf.']);
+    });
+
     it('should not hide a warning whose headline is malformed when a filter is configured', async () => {
       hass.states['binary_sensor.nina_warnung_1'] = {
         state: 'on',
@@ -925,7 +1013,7 @@ describe('NinaDwdCard', () => {
         },
       };
       hass.callService = vi.fn().mockResolvedValue({
-        result: JSON.stringify({ headline: 'Official storm warning', description: 'It is stormy.' }),
+        response: { data: { headline: 'Official storm warning', description: 'It is stormy.' } },
       });
       element.hass = hass;
       element.setConfig({ ...config, enable_translation: true, ai_entity_id: 'ai_task.test' });
@@ -1224,6 +1312,76 @@ describe('NinaDwdCard', () => {
       // Should show start of first (17:00) and end of both (09:00)
       // Note: Implementation specific time format check might optionally go here if needed,
       // but count check verifies basic deduplication.
+    });
+
+    describe('DWD warnings with the same text', () => {
+      const frost = (sensor: 'current' | 'advance', windows: [number, number][]) => {
+        hass.states[`sensor.berlin_${sensor}_warning_level`] = {
+          state: '1',
+          attributes: Object.fromEntries(
+            windows.flatMap(([start, end], i) => [
+              [`warning_${i + 1}_headline`, 'Amtliche WARNUNG vor FROST'],
+              [`warning_${i + 1}_description`, 'Es tritt mäßiger Frost auf.'],
+              [`warning_${i + 1}_level`, 1],
+              [`warning_${i + 1}_type`, 22],
+              [`warning_${i + 1}_start`, hoursFromNow(start)],
+              [`warning_${i + 1}_end`, hoursFromNow(end)],
+            ]),
+          ),
+        };
+      };
+      const render = async (): Promise<DwdWarning[]> => {
+        element.hass = hass;
+        element.setConfig(config);
+        await element.updateComplete;
+        const card = element as unknown as {
+          _collectWarnings(): Record<'dwdCurrentWarnings' | 'dwdAdvanceWarnings', DwdWarning[]>;
+          _processWarnings(warnings: DwdWarning[]): DwdWarning[];
+        };
+        const { dwdCurrentWarnings, dwdAdvanceWarnings } = card._collectWarnings();
+        const shown = card._processWarnings([...dwdCurrentWarnings, ...dwdAdvanceWarnings]);
+        expect(element.shadowRoot?.querySelectorAll('.warning')).toHaveLength(shown.length);
+        return shown;
+      };
+
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        addQuietSources(hass);
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('should stay two warnings when their times are apart', async () => {
+        frost('current', [[-1, 10]]);
+        frost('advance', [[23, 34]]);
+
+        const warnings = await render();
+
+        expect(warnings.map((w) => [w.start, w.end])).toEqual([
+          [hoursFromNow(-1), hoursFromNow(10)],
+          [hoursFromNow(23), hoursFromNow(34)],
+        ]);
+      });
+
+      it.each<[string, [number, number][], [number, number][]]>([
+        ['touch', [[-1, 10]], [[10, 20]]],
+        ['overlap', [[-1, 12]], [[10, 20]]],
+        // The two current ones only touch once the advance one stands between them.
+        [
+          'are bridged by a third',
+          [
+            [-1, 5],
+            [10, 20],
+          ],
+          [[5, 10]],
+        ],
+      ])('should be one warning when their times %s', async (_, current, advance) => {
+        frost('current', current);
+        frost('advance', advance);
+
+        expect((await render()).map((w) => [w.start, w.end])).toEqual([[hoursFromNow(-1), hoursFromNow(20)]]);
+      });
     });
 
     it('should show the later end time when NINA and DWD warnings are merged', async () => {
@@ -1864,10 +2022,7 @@ describe('NinaDwdCard', () => {
       };
 
       const callServiceMock = vi.fn().mockResolvedValue({
-        result: JSON.stringify({
-          headline: 'Translated Headline',
-          description: 'Translated Description',
-        }),
+        response: { data: { headline: 'Translated Headline', description: 'Translated Description' } },
       });
       hass.callService = callServiceMock as unknown as HomeAssistant['callService'];
 
@@ -1940,47 +2095,7 @@ describe('NinaDwdCard', () => {
       consoleErrorSpy.mockRestore();
     });
 
-    it('should handle object response from translation service', async () => {
-      hass.states['sensor.nina_warning_1'] = {
-        state: 'on',
-        attributes: {
-          headline: 'Original Headline',
-          description: 'Original Description',
-          sender: 'Test Sender',
-          severity: 'Minor',
-          start: new Date().toISOString(),
-        },
-      };
-
-      const callServiceMock = vi.fn().mockResolvedValue({
-        data: {
-          headline: 'Translated Headline',
-          description: 'Translated Description',
-          instruction: 'Translated Instruction',
-        },
-      });
-      hass.callService = callServiceMock as unknown as HomeAssistant['callService'];
-
-      element.hass = hass;
-      element.setConfig({
-        ...NinaDwdCard.getStubConfig(),
-        enable_translation: true,
-        nina_entity_prefix: 'sensor.nina_warning',
-      });
-
-      await element.updateComplete;
-
-      // Wait for async translation
-      await vi.advanceTimersByTimeAsync(1500);
-      await element.updateComplete;
-
-      expect(callServiceMock).toHaveBeenCalled();
-
-      const warning = element.shadowRoot?.querySelector('.warning');
-      expect(warning?.innerHTML).toContain('Translated Headline');
-    });
-
-    it('should handle nested object response with data string', async () => {
+    it('should find the JSON in a text answer', async () => {
       hass.states['sensor.nina_warning_1'] = {
         state: 'on',
         attributes: {
@@ -1994,11 +2109,7 @@ describe('NinaDwdCard', () => {
 
       const callServiceMock = vi.fn().mockResolvedValue({
         response: {
-          data: JSON.stringify({
-            headline: 'Nested Translated Headline',
-            description: 'Nested Translated Description',
-            instruction: 'Nested Translated Instruction',
-          }),
+          data: `Here you go:\n\`\`\`json\n${JSON.stringify({ headline: 'Nested Translated Headline' })}\n\`\`\``,
         },
       });
       hass.callService = callServiceMock as unknown as HomeAssistant['callService'];
@@ -2045,6 +2156,59 @@ describe('NinaDwdCard', () => {
       const translated = callServiceMock.mock.calls.filter(([domain]) => domain === 'ai_task');
       expect(translated).toHaveLength(1);
       expect(element.shadowRoot?.querySelectorAll('.warning')).toHaveLength(1);
+    });
+
+    // A headline that is no text threw in render(), which froze the card, and the cache brought it back for a day.
+    it('should not let a malformed translation, new or cached, stop the card', async () => {
+      const warn = (headline: string) => ({
+        state: 'on',
+        attributes: { headline, description: 'Text', severity: 'Severe', start: hoursFromNow(-1) },
+      });
+      const headlines = () =>
+        [...(element.shadowRoot?.querySelectorAll('.headline') ?? [])].map((h) => h.textContent?.trim());
+      const bad = { headline: ['a', 'b'], description: 'Translated', instruction: 7 };
+      hass.states['binary_sensor.nina_warnung_1'] = warn('Sturm');
+      translationCache.set('English', 'Hochwasser|Text|', bad as never);
+      hass.callService = vi.fn().mockResolvedValue({ response: { data: bad } }) as never;
+
+      element.hass = hass;
+      element.setConfig({ ...config, enable_translation: true });
+      await element.updateComplete;
+      await vi.runAllTimersAsync();
+      expect(headlines()).toEqual(['Sturm']);
+
+      element.hass = { ...hass, states: { ...hass.states, 'binary_sensor.nina_warnung_2': warn('Hochwasser') } };
+      await element.updateComplete;
+      await vi.runAllTimersAsync();
+      expect(headlines()).toEqual(['Sturm', 'Hochwasser']);
+      const descriptions = [...(element.shadowRoot?.querySelectorAll('.description') ?? [])];
+      expect(descriptions.map((d) => d.textContent?.trim())).toEqual(['Translated', 'Translated']);
+    });
+
+    it('should pay once for a warning two cards show, and leave no timer behind', async () => {
+      hass.states['binary_sensor.nina_warnung_1'] = {
+        state: 'on',
+        attributes: { headline: 'Sturm', description: 'Text', severity: 'Severe', start: hoursFromNow(-1) },
+      };
+      const callService = vi.fn().mockResolvedValue({ response: { data: { headline: 'Storm' } } });
+      hass.callService = callService as never;
+
+      const second = document.createElement('nina-dwd-card') as NinaDwdCard;
+      document.body.appendChild(second);
+      for (const card of [element, second]) {
+        card.hass = hass;
+        card.setConfig({ ...config, enable_translation: true });
+      }
+      await element.updateComplete;
+      await second.updateComplete;
+      await vi.advanceTimersByTimeAsync(1500);
+
+      expect(callService).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      for (const card of [element, second]) {
+        expect(card.shadowRoot?.querySelector('.headline')?.textContent?.trim()).toBe('Storm');
+      }
+      second.remove();
     });
 
     // Each card used to keep its own copy and write it whole, so the last write dropped the other card's.
@@ -2826,6 +2990,7 @@ describe('NinaDwdCard', () => {
 
     // Nothing is rendered, so claiming a row leaves a phantom gap in masonry.
     it('should report no size when the card hides itself', async () => {
+      addQuietSources(hass);
       element.hass = hass;
       element.setConfig({
         type: 'custom:nina-dwd-card',
@@ -3003,20 +3168,58 @@ describe('NinaDwdCard', () => {
       hass.states['binary_sensor.nina_warnung_1'] = ninaWarning('Amtliche WARNUNG vor STURM');
     });
 
-    // The card renders on every `hass` swap. A `shouldUpdate` gate that compares
-    // only the entities the card currently resolves cannot see a change that
-    // makes an entity resolvable in the first place - a registry entry arriving,
-    // an entity vanishing - and it silently freezes the map's cache buster.
-    it('should re-render on an unrelated hass update', async () => {
+    // Home Assistant swaps `hass` on every state change in the instance.
+    it('should ignore unrelated hass updates for up to a minute', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        element.hass = hass;
+        element.setConfig(config);
+        await element.updateComplete;
+
+        const spy = renderSpy();
+        const unrelatedUpdate = async (state: string) => {
+          element.hass = {
+            ...element.hass,
+            states: { ...element.hass.states, 'light.kitchen': { state, attributes: {} } },
+          } as HomeAssistant;
+          await element.updateComplete;
+        };
+        for (let n = 0; n < 5; n++) await unrelatedUpdate(String(n));
+        expect(spy).not.toHaveBeenCalled();
+
+        // "Today" and the map image go stale without a state change.
+        vi.setSystemTime(Date.now() + 61_000);
+        await unrelatedUpdate('on');
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each<[string, (h: HomeAssistant) => HomeAssistant]>([
+      [
+        'a slot that did not exist yet',
+        (h) => ({ ...h, states: { ...h.states, 'binary_sensor.nina_warnung_7': ninaWarning('Hochwasser') } }),
+      ],
+      [
+        'the map pin zone',
+        (h) => ({ ...h, states: { ...h.states, 'zone.home': { attributes: { latitude: 50.5, longitude: 9 } } } }),
+      ],
+      ['the theme', (h) => ({ ...h, themes: { darkMode: true, themes: {} } })],
+      ['the locale', (h) => ({ ...h, locale: { ...h.locale, time_format: '12' } })],
+    ])('should re-render for %s', async (_, change) => {
       element.hass = hass;
-      element.setConfig(config);
+      element.setConfig({
+        ...config,
+        dwd_map_land: 'hes',
+        dwd_map_position: 'above',
+        show_map_without_warnings: true,
+        map_pin_zone: 'zone.home',
+      });
       await element.updateComplete;
 
       const spy = renderSpy();
-      element.hass = {
-        ...hass,
-        states: { ...hass.states, 'light.kitchen': { state: 'on', attributes: {} } },
-      } as HomeAssistant;
+      element.hass = change(hass);
       await element.updateComplete;
 
       expect(spy).toHaveBeenCalled();
@@ -3144,7 +3347,7 @@ describe('NinaDwdCard', () => {
       sender: 'Deutscher Wetterdienst',
       severity: 'Severe',
       recommended_actions: 'Fenster schließen.',
-      affected_areas: 'Kaarst',
+      affected_areas: 'Berlin',
       web: '',
       id: 'mow.DE-1',
       sent: hoursFromNow(-2),
@@ -3368,8 +3571,8 @@ describe('NinaDwdCard', () => {
     });
 
     it('should prefer nina.get_details over the slot sensors', async () => {
-      hass.entities[SLOT] = { platform: 'nina', device_id: 'kaarst', translation_key: 'warning' };
-      slotSensors('kaarst', 1, { headline: 'Kurzfassung aus dem Sensor', severity: 'minor' });
+      hass.entities[SLOT] = { platform: 'nina', device_id: 'berlin', translation_key: 'warning' };
+      slotSensors('berlin', 1, { headline: 'Kurzfassung aus dem Sensor', severity: 'minor' });
 
       await mount();
 
@@ -3401,7 +3604,7 @@ describe('NinaDwdCard', () => {
 
     it('should translate a warning only once its details have arrived', async () => {
       callService.mockImplementation(async (domain: string) =>
-        domain === 'nina' ? answer({ [SLOT]: details() }) : { result: '{}' },
+        domain === 'nina' ? answer({ [SLOT]: details() }) : { response: { data: '{}' } },
       );
 
       await mount({ ...NINA_ONLY, enable_translation: true, translation_target: 'English' });

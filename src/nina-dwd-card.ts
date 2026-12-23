@@ -26,9 +26,10 @@ import {
 import { localize } from './localize';
 import { sanitizeHtml } from './sanitize';
 import { MAP_DATA, MapData } from './map-data';
+import { pinPercent } from './map-utils';
 import cardStyles from './styles/card.styles.scss';
 import { EVENT_CODE_ICONS } from './icons';
-import { translationCache } from './translation-cache';
+import { translationCache, TranslationEntry } from './translation-cache';
 
 /**
  * Severity colours per theme. The light palette is tuned for a white card
@@ -44,7 +45,7 @@ const SEVERITY_COLORS_LIGHT: Record<number, string> = {
 };
 
 /**
- * Neutral grey for a NINA warning whose severity is `Unknown` or missing. It
+ * Neutral grey for a NINA warning whose severity is `Unknown` or missing, and for a source without data. It
  * must not borrow the green of "no warnings". Contrast against the card
  * background: 6.05:1 (light, #fff) and 6.45:1 (dark, #1c1c1c).
  */
@@ -59,7 +60,7 @@ const SEVERITY_COLORS_DARK: Record<number, string> = {
   4: '#ff80ab' /* Extreme */,
 };
 
-/** Number of warning slots probed per NINA prefix and per DWD sensor. */
+/** Number of warning slots probed per NINA prefix. */
 const MAX_WARNING_SLOTS = 20;
 
 /** Where the keys of warnings marked as seen live, per device. */
@@ -82,6 +83,9 @@ const CARD_SIZE_PER_WARNING = 3;
 
 /** Grid rows a standalone map takes up, used by `getCardSize`. */
 const CARD_SIZE_MAP = 4;
+
+/** How long the card ignores `hass` updates that do not concern it. */
+const MAX_RENDER_AGE_MS = 60 * 1000;
 
 /** Upper bound for the expiry re-render timer (six hours). */
 const MAX_EXPIRY_TIMER_MS = 6 * 60 * 60 * 1000;
@@ -137,19 +141,40 @@ const dwdSensorKind = (entityId: string, entity?: { translation_key?: string }):
 const DEFAULT_AI_PROMPT = `Translate the following warning details to {{ target_language }}. Return ONLY a JSON object with keys: headline, description, instruction (if present). 
 Headline: {{ headline }} Description: {{ description }} Instruction: {{ instruction }}`;
 
+type Translation = Omit<TranslationEntry, 'timestamp'>;
+
+/** Translation requests on their way, by target language and warning. Shared by every card on the page. */
+const translationRequests = new Map<string, Promise<Translation>>();
+
+/**
+ * Narrows a translation to text. The model can answer anything, and so can a cache written from such an
+ * answer; a field that is not text would throw in render(), so the original stands in for it.
+ */
+const toTranslation = (raw: unknown, warning: NinaWarning | DwdWarning): Translation => {
+  const fields = (raw ?? {}) as Record<string, unknown>;
+  return {
+    headline: asOptionalString(fields.headline) || warning.headline || '',
+    description: asOptionalString(fields.description) || warning.description || '',
+    instruction: asOptionalString(fields.instruction) || warning.instruction || '',
+  };
+};
+
 export class NinaDwdCard extends LitElement {
   @property({ attribute: false }) public hass!: HomeAssistant;
   @state() private _config!: NinaDwdCardConfig;
   @state() private _editMode = false;
   @state() private _warnings: (NinaWarning | DwdWarning)[] = [];
   @state() private _showLargeMap = false;
-  @state() private _translations: Record<string, { headline: string; description: string; instruction: string }> = {};
+  @state() private _translations: Record<string, Translation> = {};
   @state() private _expandedWarnings: Set<string> = new Set();
   @state() private _seen: Set<string> = readSeen();
   private _translationInProgress = new Set<string>();
   private _error: string | undefined;
   private _cache = translationCache;
   private _hasLoggedTranslationWarning = false;
+  /** Every entity id the card has looked up, found or not. See `shouldUpdate`. */
+  private _readEntities = new Set<string>();
+  private _updatedAt = 0;
   private _expiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** Set when the expiry timer has to be rescheduled without a `hass` change. */
   private _expiryRefreshPending = false;
@@ -230,9 +255,11 @@ export class NinaDwdCard extends LitElement {
    * renders a hint instead of throwing a red error card.
    */
   private _hasWarningSource(): boolean {
-    const prefix = this._config.nina_entity_prefix;
-    const hasNina = Array.isArray(prefix) ? prefix.some((entry) => !!entry) : !!prefix;
-    return hasNina || !!this._config.dwd_device;
+    return this._getNinaPrefixes().length > 0 || !!this._config.dwd_device;
+  }
+
+  private _getNinaPrefixes(): string[] {
+    return [this._config.nina_entity_prefix ?? []].flat().filter((prefix) => !!prefix);
   }
 
   private _renderNotConfigured(modeClass: string): TemplateResult {
@@ -247,22 +274,33 @@ export class NinaDwdCard extends LitElement {
   }
 
   /**
-   * The warnings the card renders. Mirrors the render path: the separate view
-   * processes the current and the advance list on their own, so each is capped
-   * at `max_warnings` and the card can render up to twice as many warnings as
-   * the combined view.
+   * The warnings the card renders. Only the separate view has an advance list; it processes both lists
+   * on their own, so each is capped at `max_warnings`.
    */
-  private _displayedWarnings(
-    ninaWarnings: NinaWarning[],
-    dwdCurrentWarnings: DwdWarning[],
-    dwdAdvanceWarnings: DwdWarning[],
-  ): (NinaWarning | DwdWarning)[] {
+  private _displayedWarnings({
+    ninaWarnings,
+    dwdCurrentWarnings,
+    dwdAdvanceWarnings,
+  }: ReturnType<NinaDwdCard['_collectWarnings']>): Record<'current' | 'advance', (NinaWarning | DwdWarning)[]> {
+    const current = [...ninaWarnings, ...dwdCurrentWarnings];
     return this._config.separate_advance_warnings
-      ? [
-          ...this._processWarnings([...ninaWarnings, ...dwdCurrentWarnings]),
-          ...this._processWarnings([...dwdAdvanceWarnings]),
-        ]
-      : this._processWarnings([...ninaWarnings, ...dwdCurrentWarnings, ...dwdAdvanceWarnings]);
+      ? { current: this._processWarnings(current), advance: this._processWarnings(dwdAdvanceWarnings) }
+      : { current: this._processWarnings([...current, ...dwdAdvanceWarnings]), advance: [] };
+  }
+
+  private _hasStandaloneMap(): boolean {
+    const position = this._config.dwd_map_position;
+    return !!this._getMapUrl() && (position === 'above' || position === 'below');
+  }
+
+  /** Whether `hide_when_no_warnings` hides the card. A source that cannot be read is no all-clear. */
+  private _isHidden(count: number, sourceMissing: boolean): boolean {
+    return (
+      count === 0 &&
+      !sourceMissing &&
+      !!this._config.hide_when_no_warnings &&
+      !(this._config.show_map_without_warnings && this._hasStandaloneMap())
+    );
   }
 
   /**
@@ -273,24 +311,15 @@ export class NinaDwdCard extends LitElement {
   public getCardSize(): number {
     if (!this._config || !this.hass) return CARD_SIZE_PER_WARNING;
 
-    const { ninaWarnings, dwdCurrentWarnings, dwdAdvanceWarnings } = this._collectWarnings();
-    const count = this._displayedWarnings(ninaWarnings, dwdCurrentWarnings, dwdAdvanceWarnings).length;
-
-    const standaloneMap =
-      this._getMapUrl() && (this._config.dwd_map_position === 'above' || this._config.dwd_map_position === 'below')
-        ? CARD_SIZE_MAP
-        : 0;
+    const collected = this._collectWarnings();
+    const { current, advance } = this._displayedWarnings(collected);
+    const count = current.length + advance.length;
 
     // `hide_when_no_warnings` renders nothing at all, so claiming a row would
     // leave a phantom gap in the masonry layout.
-    if (
-      count === 0 &&
-      this._config.hide_when_no_warnings &&
-      !(this._config.show_map_without_warnings && standaloneMap)
-    ) {
-      return 0;
-    }
+    if (this._isHidden(count, collected.sourceMissing)) return 0;
 
+    const standaloneMap = this._hasStandaloneMap() ? CARD_SIZE_MAP : 0;
     const header = this._config.title ? 1 : 0;
 
     return header + standaloneMap + Math.max(1, count * CARD_SIZE_PER_WARNING);
@@ -307,8 +336,8 @@ export class NinaDwdCard extends LitElement {
     const firstDwdIndex = warnings.findIndex((w) => 'level' in w);
 
     return html`${warnings.map((warning, index) => {
-      const key = this._getWarningKey(warning);
-      const translation = this._translations[key];
+      const translation = this._translations[this._getWarningKey(warning)];
+      const seenKey = this._getSeenKey(warning);
       // A warning is not guaranteed to carry a headline or a description, and a
       // single incomplete one must not throw and take every other warning with it.
       const description = translation?.description || warning.description || '';
@@ -319,12 +348,11 @@ export class NinaDwdCard extends LitElement {
       let isTruncated = false;
       if (this._config.description_max_length && processedDescription.length > this._config.description_max_length) {
         isTruncated = true;
-        if (!this._expandedWarnings.has(key)) {
+        if (!this._expandedWarnings.has(seenKey)) {
           processedDescription = `${processedDescription.substring(0, this._config.description_max_length)}...`;
         }
       }
 
-      const seenKey = this._getSeenKey(warning);
       if (this._seen.has(seenKey)) {
         return html`
           ${index > 0 ? html`<hr />` : ''}
@@ -386,11 +414,11 @@ export class NinaDwdCard extends LitElement {
                     <button
                       type="button"
                       class="expand-button"
-                      aria-expanded=${this._expandedWarnings.has(key) ? 'true' : 'false'}
-                      @click=${() => this._toggleExpand(key)}
+                      aria-expanded=${this._expandedWarnings.has(seenKey) ? 'true' : 'false'}
+                      @click=${() => this._toggleExpand(seenKey)}
                     >
                       ${
-                        this._expandedWarnings.has(key)
+                        this._expandedWarnings.has(seenKey)
                           ? localize(this.hass, 'card.show_less')
                           : localize(this.hass, 'card.show_more')
                       }
@@ -469,7 +497,28 @@ export class NinaDwdCard extends LitElement {
     this.requestUpdate();
   }
 
+  /** Reads an entity and remembers it, so that `shouldUpdate` renders again when it changes, appears or vanishes. */
+  private _readState(entityId: string): HomeAssistant['states'][string] | undefined {
+    this._readEntities.add(entityId);
+    return this.hass.states[entityId];
+  }
+
+  /**
+   * Home Assistant replaces `hass` on every state change in the instance. Only a change to an entity the
+   * card has read, or to anything in `hass` besides the states (registries, locale, theme), matters here.
+   * The time does too ("today", the map image, a failed details call to retry), so one update a minute passes.
+   */
+  protected shouldUpdate(changedProperties: Map<string | number | symbol, unknown>): boolean {
+    const old = changedProperties.get('hass') as HomeAssistant | undefined;
+    if (!old || changedProperties.size > 1 || Date.now() - this._updatedAt >= MAX_RENDER_AGE_MS) return true;
+    return (
+      (Object.keys(this.hass) as (keyof HomeAssistant)[]).some((k) => k !== 'states' && old[k] !== this.hass[k]) ||
+      [...this._readEntities].some((entityId) => old.states[entityId] !== this.hass.states[entityId])
+    );
+  }
+
   protected updated(changedProperties: Map<string | number | symbol, unknown>): void {
+    this._updatedAt = Date.now();
     if (changedProperties.has('_showLargeMap')) {
       // Move focus into the lightbox so Escape works, and back to the map when it closes.
       if (this._showLargeMap) {
@@ -494,21 +543,19 @@ export class NinaDwdCard extends LitElement {
       this._refreshNinaDetails();
     }
 
-    const { ninaWarnings, dwdCurrentWarnings, dwdAdvanceWarnings } = this._collectWarnings();
-    const allWarnings = [...ninaWarnings, ...dwdCurrentWarnings, ...dwdAdvanceWarnings];
+    const collected = this._collectWarnings();
+    const { current, advance } = this._displayedWarnings(collected);
 
     // Only what is rendered is translated: each call is a paid AI request. A
     // warning whose details are still on their way is translated once they
     // arrive: the answer re-runs this path, and translating now would send the
     // AI a warning without its text and cache that result.
-    const translatable = this._displayedWarnings(ninaWarnings, dwdCurrentWarnings, dwdAdvanceWarnings).filter(
-      (warning) => !this._ninaDetailsPending.has(warning.entity_id),
-    );
+    const translatable = [...current, ...advance].filter((warning) => !this._ninaDetailsPending.has(warning.entity_id));
     if (dataChanged && translatable.length > 0) {
       this._translateWarnings(translatable);
     }
 
-    this._scheduleExpiryRefresh(allWarnings);
+    this._scheduleExpiryRefresh(collected);
   }
 
   public connectedCallback(): void {
@@ -517,8 +564,7 @@ export class NinaDwdCard extends LitElement {
     // to a Lovelace view - does not re-render, so `updated()` would never
     // schedule a new one.
     if (this.hass && this._config) {
-      const { ninaWarnings, dwdCurrentWarnings, dwdAdvanceWarnings } = this._collectWarnings();
-      this._scheduleExpiryRefresh([...ninaWarnings, ...dwdCurrentWarnings, ...dwdAdvanceWarnings]);
+      this._scheduleExpiryRefresh(this._collectWarnings());
     }
   }
 
@@ -541,14 +587,18 @@ export class NinaDwdCard extends LitElement {
    * again - up to five minutes for NINA, and indefinitely for a DWD sensor
    * whose other attributes do not change.
    *
-   * @param warnings The warnings currently displayed.
+   * @param collected The warnings currently collected.
    */
-  private _scheduleExpiryRefresh(warnings: (NinaWarning | DwdWarning)[]): void {
+  private _scheduleExpiryRefresh({
+    ninaWarnings,
+    dwdCurrentWarnings,
+    dwdAdvanceWarnings,
+  }: ReturnType<NinaDwdCard['_collectWarnings']>): void {
     this._clearExpiryTimer();
     if (this._config?.hide_expired === false) return;
 
     const now = Date.now();
-    const nextEnd = warnings
+    const nextEnd = [...ninaWarnings, ...dwdCurrentWarnings, ...dwdAdvanceWarnings]
       .map((warning) => getWarningEndTime(warning))
       .filter((end): end is number => end !== undefined && end > now)
       .sort((a, b) => a - b)[0];
@@ -578,39 +628,67 @@ export class NinaDwdCard extends LitElement {
       return this._renderNotConfigured(modeClass);
     }
 
-    const { ninaWarnings, dwdCurrentWarnings, dwdAdvanceWarnings } = this._collectWarnings();
+    const collected = this._collectWarnings();
+    const { current, advance } = this._displayedWarnings(collected);
     const mapUrl = this._getMapUrl();
+    const hasDwdWarnings = collected.dwdCurrentWarnings.length + collected.dwdAdvanceWarnings.length > 0;
+    const isHidden = this._isHidden(current.length + advance.length, collected.sourceMissing);
 
-    const hasDwdWarnings = [...dwdCurrentWarnings, ...dwdAdvanceWarnings].length > 0;
-    const renderMap = (position: 'above' | 'below') => this._renderMap(position, mapUrl, hasDwdWarnings);
+    const card =
+      isHidden && !this._editMode
+        ? ''
+        : html`
+            <ha-card
+              class=${modeClass}
+              style=${`
+                ${isHidden ? 'opacity: 0.5;' : ''}
+                ${this._config.font_size ? `font-size: ${this._config.font_size}px;` : ''}
+                ${this._hasTapAction() ? 'cursor: pointer;' : ''}
+              `}
+              @click=${this._handleCardTap}
+            >
+              ${this._config.title ? html`<div class="card-header">${this._config.title}</div>` : ''}
+              <div class="card-content">
+                ${this._renderMap('above', mapUrl, hasDwdWarnings)}
+                <div class="warnings-container">
+                  ${this._renderWarningLists(current, advance, mapUrl)}
+                  ${this._renderStatusLine(current.length + advance.length, collected.sourceMissing)}
+                  ${
+                    isHidden
+                      ? html`<div class="no-warnings">${localize(this.hass, 'card.hidden_in_view_mode')}</div>`
+                      : ''
+                  }
+                </div>
+                ${this._renderMap('below', mapUrl, hasDwdWarnings)}
+              </div>
+            </ha-card>
+          `;
 
-    const editMode = this._editMode;
+    return html` ${card} ${this._showLargeMap && mapUrl ? this._renderLightbox(mapUrl, modeClass) : ''} `;
+  }
 
-    let cardContent: TemplateResult;
-
-    if (this._config.separate_advance_warnings) {
-      cardContent = this._renderSeparateView(
-        ninaWarnings,
-        dwdCurrentWarnings,
-        dwdAdvanceWarnings,
-        modeClass,
-        editMode,
-        mapUrl,
-        renderMap,
-      );
-    } else {
-      cardContent = this._renderCombinedView(
-        ninaWarnings,
-        dwdCurrentWarnings,
-        dwdAdvanceWarnings,
-        modeClass,
-        editMode,
-        mapUrl,
-        renderMap,
-      );
-    }
-
-    return html` ${cardContent} ${this._showLargeMap && mapUrl ? this._renderLightbox(mapUrl, modeClass) : ''} `;
+  private _renderWarningLists(
+    current: (NinaWarning | DwdWarning)[],
+    advance: (NinaWarning | DwdWarning)[],
+    mapUrl: string | undefined,
+  ): TemplateResult {
+    return html`
+      ${
+        this._config.separate_advance_warnings && current.length > 0
+          ? html`<div class="sub-header">${localize(this.hass, 'card.current_warnings')}</div>`
+          : ''
+      }
+      ${this._renderWarnings(current, mapUrl)}
+      ${
+        advance.length > 0
+          ? html`
+              ${current.length > 0 ? html`<hr class="section-divider" />` : ''}
+              <div class="sub-header">${localize(this.hass, 'card.advance_warnings')}</div>
+              ${this._renderWarnings(advance, undefined)}
+            `
+          : ''
+      }
+    `;
   }
 
   private _getThemeSettings(): { isDarkMode: boolean; modeClass: string } {
@@ -624,19 +702,7 @@ export class NinaDwdCard extends LitElement {
   }
 
   private _collectWarnings() {
-    const ninaWarnings: NinaWarning[] = this._getNinaWarnings();
-    let dwdCurrentWarnings: DwdWarning[] = [];
-    let dwdAdvanceWarnings: DwdWarning[] = [];
-
-    if (this._config.dwd_device) {
-      const deviceEntities = this._getDwdEntitiesFromDevice(this._config.dwd_device);
-      if (deviceEntities.current) {
-        dwdCurrentWarnings = this._getDwdWarnings(deviceEntities.current);
-      }
-      if (deviceEntities.advance) {
-        dwdAdvanceWarnings = this._getDwdWarnings(deviceEntities.advance);
-      }
-    }
+    const dwd = this._getDwdEntitiesFromDevice(this._config.dwd_device);
 
     // Filtered here and not in _processWarnings, so hidden warnings are not
     // translated either. That also puts the filter ahead of the duplicate merge,
@@ -667,10 +733,27 @@ export class NinaDwdCard extends LitElement {
         : unexpired(warnings);
 
     return {
-      ninaWarnings: visible(ninaWarnings),
-      dwdCurrentWarnings: visible(dwdCurrentWarnings),
-      dwdAdvanceWarnings: visible(dwdAdvanceWarnings),
+      ninaWarnings: visible(this._getNinaWarnings()),
+      dwdCurrentWarnings: visible(this._getDwdWarnings(dwd.current)),
+      dwdAdvanceWarnings: visible(this._getDwdWarnings(dwd.advance)),
+      sourceMissing: this._isSourceMissing(Object.values(dwd)),
     };
+  }
+
+  /**
+   * Whether a configured source cannot be read, so that finding no warning does not mean there is none.
+   * A DWD device with only one of its two sensors is fine: the user can disable the other.
+   */
+  private _isSourceMissing(dwdSensors: string[]): boolean {
+    const isReadable = (stateObj?: { state: string }): boolean =>
+      !!stateObj && stateObj.state !== 'unavailable' && stateObj.state !== 'unknown';
+    const slots = this._getNinaSlots();
+
+    return (
+      this._getNinaPrefixes().some((prefix) => !slots.some((s) => s.prefix === prefix && isReadable(s.stateObj))) ||
+      (!!this._config.dwd_device &&
+        (dwdSensors.length === 0 || dwdSensors.some((entityId) => !isReadable(this._readState(entityId)))))
+    );
   }
 
   private _getMapUrl(): string | undefined {
@@ -740,7 +823,7 @@ export class NinaDwdCard extends LitElement {
 
     // If a zone entity is configured, try to get coordinates from it
     if (this._config.map_pin_zone) {
-      const zoneState = this.hass.states[this._config.map_pin_zone];
+      const zoneState = this._readState(this._config.map_pin_zone);
       if (zoneState) {
         lat = zoneState.attributes.latitude;
         lon = zoneState.attributes.longitude;
@@ -751,17 +834,8 @@ export class NinaDwdCard extends LitElement {
       return '';
     }
 
-    const { bounds, padding } = mapData;
-    const xNorm = (lon - bounds.minLon) / (bounds.maxLon - bounds.minLon);
-    const yNorm = (lat - bounds.minLat) / (bounds.maxLat - bounds.minLat);
-
-    const usableWidth = 100 - padding.left - padding.right;
-    const usableHeight = 100 - padding.top - padding.bottom;
-
-    const xPercent = padding.left + xNorm * usableWidth;
-    const yPercent = padding.top + (1 - yNorm) * usableHeight;
-
-    return `left: ${xPercent}%; top: ${yPercent}%;`;
+    const { x, y } = pinPercent(lat, lon, mapData);
+    return `left: ${x}%; top: ${y}%;`;
   }
 
   private _renderMap(
@@ -842,137 +916,14 @@ export class NinaDwdCard extends LitElement {
     this._closeLargeMap();
   };
 
-  private _handleDialogClick(e: Event) {
-    // Close on backdrop click (dialog element itself)
-    if (e.target === e.currentTarget) {
-      this._showLargeMap = false;
+  /** The all-clear, or that a source cannot be read. The latter also shows below the warnings of the other sources. */
+  private _renderStatusLine(count: number, sourceMissing: boolean): TemplateResult | string {
+    if (sourceMissing) {
+      return html`<div class="no-warnings" style="color: ${this._getUnknownColor()}">
+        ${localize(this.hass, 'card.data_unavailable')}
+      </div>`;
     }
-  }
-
-  private _renderSeparateView(
-    ninaWarnings: NinaWarning[],
-    dwdCurrentWarnings: DwdWarning[],
-    dwdAdvanceWarnings: DwdWarning[],
-    modeClass: string,
-    editMode: boolean,
-    mapUrl: string | undefined,
-    renderMap: (pos: 'above' | 'below') => TemplateResult | string,
-  ): TemplateResult {
-    const currentRaw = [...ninaWarnings, ...dwdCurrentWarnings];
-    const advanceRaw = [...dwdAdvanceWarnings];
-
-    const processedCurrent = this._processWarnings(currentRaw);
-    const processedAdvance = this._processWarnings(advanceRaw);
-
-    const isHidden =
-      processedCurrent.length === 0 &&
-      processedAdvance.length === 0 &&
-      this._config.hide_when_no_warnings &&
-      !(
-        this._config.show_map_without_warnings &&
-        mapUrl &&
-        (this._config.dwd_map_position === 'above' || this._config.dwd_map_position === 'below')
-      );
-
-    const cardStyle = `
-      ${isHidden && editMode ? 'opacity: 0.5;' : ''}
-      ${this._config.font_size ? `font-size: ${this._config.font_size}px;` : ''}
-      ${this._hasTapAction() ? 'cursor: pointer;' : ''}
-    `;
-
-    if (isHidden && !editMode) {
-      return html``;
-    }
-
-    return html`
-      <ha-card class=${modeClass} style=${cardStyle} @click=${this._handleCardTap}>
-        ${this._config.title ? html`<div class="card-header">${this._config.title}</div>` : ''}
-        <div class="card-content">
-          ${renderMap('above')}
-          <div class="warnings-container">
-            ${
-              processedCurrent.length > 0
-                ? html`
-                    <div class="sub-header">${localize(this.hass, 'card.current_warnings')}</div>
-                    ${this._renderWarnings(processedCurrent, mapUrl)}
-                  `
-                : ''
-            }
-            ${
-              processedAdvance.length > 0
-                ? html`
-                    ${processedCurrent.length > 0 ? html`<hr class="section-divider" />` : ''}
-                    <div class="sub-header">${localize(this.hass, 'card.advance_warnings')}</div>
-                    ${this._renderWarnings(processedAdvance, undefined)}
-                  `
-                : ''
-            }
-            ${processedCurrent.length === 0 && processedAdvance.length === 0 ? this._renderNoWarnings() : ''}
-            ${
-              isHidden && editMode
-                ? html`<div class="no-warnings">${localize(this.hass, 'card.hidden_in_view_mode')}</div>`
-                : ''
-            }
-          </div>
-          ${renderMap('below')}
-        </div>
-      </ha-card>
-    `;
-  }
-
-  private _renderCombinedView(
-    ninaWarnings: NinaWarning[],
-    dwdCurrentWarnings: DwdWarning[],
-    dwdAdvanceWarnings: DwdWarning[],
-    modeClass: string,
-    editMode: boolean,
-    mapUrl: string | undefined,
-    renderMap: (pos: 'above' | 'below') => TemplateResult | string,
-  ): TemplateResult {
-    const allWarningsRaw = [...ninaWarnings, ...dwdCurrentWarnings, ...dwdAdvanceWarnings];
-    const processedWarnings = this._processWarnings(allWarningsRaw);
-
-    const isHidden =
-      processedWarnings.length === 0 &&
-      this._config.hide_when_no_warnings &&
-      !(
-        this._config.show_map_without_warnings &&
-        mapUrl &&
-        (this._config.dwd_map_position === 'above' || this._config.dwd_map_position === 'below')
-      );
-
-    const cardStyle = `
-      ${isHidden && editMode ? 'opacity: 0.5;' : ''}
-      ${this._config.font_size ? `font-size: ${this._config.font_size}px;` : ''}
-      ${this._hasTapAction() ? 'cursor: pointer;' : ''}
-    `;
-
-    if (isHidden && !editMode) return html``;
-
-    return html`
-      <ha-card class=${modeClass} style=${cardStyle} @click=${this._handleCardTap}>
-        ${this._config.title ? html`<div class="card-header">${this._config.title}</div>` : ''}
-        <div class="card-content">
-          ${renderMap('above')}
-          <div class="warnings-container">
-            ${
-              processedWarnings.length === 0
-                ? this._renderNoWarnings()
-                : this._renderWarnings(processedWarnings, mapUrl)
-            }
-            ${
-              isHidden && editMode
-                ? html`<div class="no-warnings">${localize(this.hass, 'card.hidden_in_view_mode')}</div>`
-                : ''
-            }
-          </div>
-          ${renderMap('below')}
-        </div>
-      </ha-card>
-    `;
-  }
-
-  private _renderNoWarnings(): TemplateResult {
+    if (count > 0) return '';
     return html`<div
       class="no-warnings"
       style="color: ${this._config.color_overrides?.no_warning || this._getSeverityPalette()[0]}"
@@ -1045,6 +996,10 @@ export class NinaDwdCard extends LitElement {
     return this._getThemeSettings().isDarkMode ? SEVERITY_COLORS_DARK : SEVERITY_COLORS_LIGHT;
   }
 
+  private _getUnknownColor(): string {
+    return this._getThemeSettings().isDarkMode ? UNKNOWN_SEVERITY_COLOR_DARK : UNKNOWN_SEVERITY_COLOR_LIGHT;
+  }
+
   private _getWarningColor(warning: NinaWarning | DwdWarning): string {
     const overrides = this._config.color_overrides || {};
     const score = this._getSeverityScore(warning);
@@ -1053,7 +1008,7 @@ export class NinaDwdCard extends LitElement {
     // A NINA warning without a known severity is still a warning: draw it grey,
     // not in the green of "no warnings".
     if (score === 0 && 'severity' in warning) {
-      return this._getThemeSettings().isDarkMode ? UNKNOWN_SEVERITY_COLOR_DARK : UNKNOWN_SEVERITY_COLOR_LIGHT;
+      return this._getUnknownColor();
     }
 
     switch (score) {
@@ -1073,36 +1028,25 @@ export class NinaDwdCard extends LitElement {
   }
 
   /**
-   * The NINA slot entities of the configured prefixes that hold a warning.
+   * The NINA slot entities of the configured prefixes.
    *
    * Every slot is probed, not just the ones up to the first gap: a user can
    * disable the NINA slot entities they do not need, and an integration reload
    * can leave the registry without slot 1 while slot 2 is still there. The total
    * number of rendered warnings is limited later.
    */
-  private _getActiveNinaSlots(): { prefix: string; entityId: string; stateObj: HomeAssistant['states'][string] }[] {
-    const slots: { prefix: string; entityId: string; stateObj: HomeAssistant['states'][string] }[] = [];
-    if (!this.hass || !this._config) return slots;
-    const prefixes = Array.isArray(this._config.nina_entity_prefix)
-      ? this._config.nina_entity_prefix
-      : this._config.nina_entity_prefix
-        ? [this._config.nina_entity_prefix]
-        : [];
+  private _getNinaSlots(): { prefix: string; entityId: string; stateObj: HomeAssistant['states'][string] }[] {
+    return this._getNinaPrefixes().flatMap((prefix) =>
+      Array.from({ length: MAX_WARNING_SLOTS }, (_, i) => {
+        const entityId = [`${prefix}_${i + 1}`, `${prefix}${i + 1}`].find((id) => this._readState(id)) ?? '';
+        return { prefix, entityId, stateObj: this.hass.states[entityId] };
+      }).filter(({ stateObj }) => !!stateObj),
+    );
+  }
 
-    for (const prefix of prefixes) {
-      if (!prefix) continue;
-      for (let i = 1; i <= MAX_WARNING_SLOTS; i++) {
-        let entityId = `${prefix}_${i}`;
-        if (!this.hass.states[entityId]) {
-          entityId = `${prefix}${i}`;
-        }
-        const stateObj = this.hass.states[entityId];
-        if (stateObj && stateObj.state === 'on') {
-          slots.push({ prefix, entityId, stateObj });
-        }
-      }
-    }
-    return slots;
+  /** The NINA slot entities that hold a warning. */
+  private _getActiveNinaSlots() {
+    return this._getNinaSlots().filter(({ stateObj }) => stateObj.state === 'on');
   }
 
   /**
@@ -1119,7 +1063,7 @@ export class NinaDwdCard extends LitElement {
       const key: unknown = entity?.translation_key;
       if (entity?.device_id !== deviceId || entity.platform !== 'nina' || typeof key !== 'string') continue;
       if (!NINA_SLOT_SENSOR_FIELDS.has(key) || /(\d+)$/.exec(id)?.[1] !== slot) continue;
-      const state = this.hass.states[id]?.state;
+      const state = this._readState(id)?.state;
       if (state && state !== 'unavailable' && state !== 'unknown') values[key] = state;
     }
     return values;
@@ -1268,24 +1212,17 @@ export class NinaDwdCard extends LitElement {
     const warnings: DwdWarning[] = [];
     if (!entityId) return warnings;
 
-    const stateObj = this.hass.states[entityId];
+    const stateObj = this._readState(entityId);
     if (!stateObj || stateObj.state === '0') return warnings;
 
     // The state of the sensor indicates the highest warning level, not the number of warnings.
-    // We iterate until we no longer find warning attributes.
-    for (let i = 1; i <= MAX_WARNING_SLOTS; i++) {
-      const rawHeadline = stateObj.attributes[`warning_${i}_headline`];
-      // An absent or empty headline attribute marks the end of the list. A
-      // headline that is present but not a string does not: the warning exists,
-      // it is just malformed, so it is kept and rendered without a headline.
-      if (rawHeadline === undefined || rawHeadline === null || rawHeadline === '') {
-        break;
-      }
-
+    // The list ends where the headline attribute is absent. A headline that is there but empty or
+    // malformed does not end it: that warning exists, so it is kept and rendered without a headline.
+    for (let i = 1; `warning_${i}_headline` in stateObj.attributes; i++) {
       // The DWD attributes are as untyped as the NINA ones, so they are narrowed
       // at the same boundary. Anything that is not a string counts as absent.
       warnings.push({
-        headline: asOptionalString(rawHeadline),
+        headline: asOptionalString(stateObj.attributes[`warning_${i}_headline`]),
         description: asOptionalString(stateObj.attributes[`warning_${i}_description`]),
         entity_id: entityId,
         level: stateObj.attributes[`warning_${i}_level`],
@@ -1317,121 +1254,74 @@ export class NinaDwdCard extends LitElement {
       deduplicatedWarnings.get(key)!.push(warning);
     }
 
-    const processedWarnings: (NinaWarning | DwdWarning)[] = [];
+    const startOf = (w: NinaWarning | DwdWarning): number => new Date(w.start).getTime() || 0;
+    const isDwd = (w: NinaWarning | DwdWarning): boolean => 'event' in w || ('level' in w && w.level !== undefined);
 
-    // Process each group
-    for (const group of deduplicatedWarnings.values()) {
-      // If only one warning in group, just use it
-      if (group.length === 1) {
-        processedWarnings.push(group[0]);
-        continue;
+    const normalize = (str: string | undefined | null): string => {
+      return (str || '')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/[·•.]/g, '')
+        .replace(/;/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+    };
+
+    // DWD reuses its texts: frost tonight and frost tomorrow night read the same. Only windows that
+    // overlap or touch are one warning. A missing end is an open one.
+    const isSameWarning = (a: NinaWarning | DwdWarning, b: NinaWarning | DwdWarning): boolean =>
+      normalize(a.description) === normalize(b.description) &&
+      (!!this._config.hide_instructions || normalize(a.instruction) === normalize(b.instruction)) &&
+      startOf(a) <= (getWarningEndTime(b) ?? Infinity) &&
+      startOf(b) <= (getWarningEndTime(a) ?? Infinity);
+
+    // Warnings merged into one entry can originate from different NINA areas.
+    const mergeAreas = (target: NinaWarning | DwdWarning, source: NinaWarning | DwdWarning): void => {
+      const sourceAreas = 'areas' in source ? source.areas : undefined;
+      if (!sourceAreas?.length) return;
+      const targetAreas = ('areas' in target ? target.areas : undefined) || [];
+      (target as NinaWarning).areas = [...targetAreas, ...sourceAreas.filter((a) => !targetAreas.includes(a))];
+      (target as NinaWarning).areaDevices = {
+        ...(source as NinaWarning).areaDevices,
+        ...(target as NinaWarning).areaDevices,
+      };
+    };
+
+    /** Widens `existing` to the earliest start and the latest end of both. */
+    const mergeInto = (existing: NinaWarning | DwdWarning, warning: NinaWarning | DwdWarning): void => {
+      const first = !existing.start || (warning.start && startOf(warning) < startOf(existing)) ? warning : existing;
+      const last = (getWarningEndTime(warning) ?? 0) > (getWarningEndTime(existing) ?? 0) ? warning : existing;
+      const start = first.start;
+      const end = 'expires' in last ? last.expires : last.end;
+
+      mergeAreas(existing, warning);
+      if (!isDwd(existing) && isDwd(warning)) {
+        // The DWD fields win, for the icon. What only NINA has (sender, link, areas) stays.
+        const { areas, areaDevices } = existing as NinaWarning;
+        Object.assign(existing, warning, { areas, areaDevices });
       }
 
-      // If multiple, try to merge identical content
-      // We need to compare description and instruction
-      // We can use a simple O(N^2) approach or sort/map. Given small N usually, simple loop is fine.
-      const mergedInGroup: (NinaWarning | DwdWarning)[] = [];
+      existing.start = start;
+      // A merged entry can carry both `expires` (NINA) and `end` (DWD); keep them in sync.
+      if (end && 'expires' in existing) existing.expires = end;
+      if (end && ('end' in existing || !('expires' in existing))) (existing as DwdWarning).end = end;
+    };
 
-      // Warnings merged into one entry can originate from different NINA areas.
-      const mergeAreas = (target: NinaWarning | DwdWarning, source: NinaWarning | DwdWarning): void => {
-        const sourceAreas = 'areas' in source ? source.areas : undefined;
-        if (!sourceAreas?.length) return;
-        const targetAreas = ('areas' in target ? target.areas : undefined) || [];
-        (target as NinaWarning).areas = [...targetAreas, ...sourceAreas.filter((a) => !targetAreas.includes(a))];
-        (target as NinaWarning).areaDevices = {
-          ...(source as NinaWarning).areaDevices,
-          ...(target as NinaWarning).areaDevices,
-        };
-      };
-
-      const getEndValue = (w: NinaWarning | DwdWarning): string | undefined =>
-        'expires' in w ? w.expires : (w as DwdWarning).end;
-      const getEndTime = (w: NinaWarning | DwdWarning): number => {
-        const value = getEndValue(w);
-        return value ? new Date(value).getTime() : 0;
-      };
-      // A merged object can carry both `expires` (NINA) and `end` (DWD); keep them in sync.
-      const setEnd = (target: NinaWarning | DwdWarning, value: string | undefined): void => {
-        if (!value) return;
-        if ('expires' in target) (target as NinaWarning).expires = value;
-        if ('end' in target || !('expires' in target)) (target as DwdWarning).end = value;
-      };
-
-      const normalize = (str: string | undefined | null): string => {
-        return (str || '')
-          .replace(/<[^>]*>/g, ' ')
-          .replace(/[·•.]/g, '')
-          .replace(/;/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .toLowerCase();
-      };
-
+    const mergeSame = (group: (NinaWarning | DwdWarning)[]): (NinaWarning | DwdWarning)[] => {
+      const merged: (NinaWarning | DwdWarning)[] = [];
       for (const warning of group) {
-        let merged = false;
-        for (const existing of mergedInGroup) {
-          // Check if content matches
-          const descriptionMatch = normalize(warning.description) === normalize(existing.description);
-          const instructionMatch =
-            this._config.hide_instructions || normalize(warning.instruction) === normalize(existing.instruction);
-
-          if (descriptionMatch && instructionMatch) {
-            // MERGE
-            // Check if one is DWD and the other is NINA. Prefer DWD to keep icons.
-            const isDwd = (w: NinaWarning | DwdWarning) => 'event' in w || ('level' in w && w.level !== undefined);
-
-            // If existing is NINA and new is DWD, swap them so we keep DWD as base
-            if (!isDwd(existing) && isDwd(warning)) {
-              // Swap content of existing with warning
-              const tempStart = existing.start;
-              const tempEnd = 'expires' in existing ? (existing as NinaWarning).expires : (existing as DwdWarning).end;
-
-              // Copy properties from DWD warning to existing object (effectively morphing it)
-              Object.assign(existing, warning);
-
-              // Restore/Merge times
-              const existingStartMs = tempStart ? new Date(tempStart).getTime() : 0;
-              const newStartMs = warning.start ? new Date(warning.start).getTime() : 0;
-              if (existingStartMs < newStartMs && tempStart) {
-                existing.start = tempStart;
-              }
-
-              // Object.assign left the NINA `expires` next to the DWD `end`, and formatTime
-              // prefers `expires`. Write the latest end time to every end field.
-              const newEndMs = getEndTime(warning);
-              const originalEndMs = tempEnd ? new Date(tempEnd).getTime() : 0;
-              setEnd(existing, originalEndMs > newEndMs && tempEnd ? tempEnd : getEndValue(warning));
-            } else {
-              // Normal merge (existing is base)
-              // Update start time to be the earliest
-              const existingStart = existing.start ? new Date(existing.start).getTime() : 0;
-              const newStart = warning.start ? new Date(warning.start).getTime() : 0;
-              if (newStart < existingStart) {
-                existing.start = warning.start;
-              }
-
-              // Update end/expires time to be the latest
-              if (getEndTime(warning) > getEndTime(existing)) {
-                setEnd(existing, getEndValue(warning));
-              }
-            }
-
-            mergeAreas(existing, warning);
-
-            merged = true;
-            break;
-          }
-        }
-        if (!merged) {
-          mergedInGroup.push({ ...warning }); // Clone to avoid mutating original if needed, though we mutate the clone above
-        }
+        const existing = merged.find((other) => isSameWarning(other, warning));
+        if (existing) mergeInto(existing, warning);
+        else merged.push({ ...warning });
       }
-      processedWarnings.push(...mergedInGroup);
-    }
+      // A merge can close the gap between two entries that did not touch before.
+      return merged.length < group.length ? mergeSame(merged) : merged;
+    };
+
+    const processedWarnings = [...deduplicatedWarnings.values()].flatMap(mergeSame);
 
     const bySeverity = (a: NinaWarning | DwdWarning, b: NinaWarning | DwdWarning): number =>
       this._getSeverityScore(b) - this._getSeverityScore(a);
-    const startOf = (w: NinaWarning | DwdWarning): number => new Date(w.start).getTime() || 0;
     const newest = this._config.sort_by === 'newest';
     // Severity decides which warnings make the max_warnings cut (ties: newest first); sort_by only orders the kept ones.
     let processed = processedWarnings
@@ -1454,7 +1344,7 @@ export class NinaDwdCard extends LitElement {
     return processed;
   }
 
-  private _getDwdEntitiesFromDevice(deviceId: string): { current?: string; advance?: string } {
+  private _getDwdEntitiesFromDevice(deviceId?: string): { current?: string; advance?: string } {
     const entities: { current?: string; advance?: string } = {};
     if (!deviceId) return entities;
 
@@ -1516,150 +1406,84 @@ export class NinaDwdCard extends LitElement {
     if (!this._config.enable_translation || !this.hass) return;
 
     const targetLanguage = this._config.translation_target || 'English';
-    const [domain, service] = ['ai_task', 'generate_data'];
 
     for (const warning of warnings) {
       const key = this._getWarningKey(warning);
+      if (this._translations[key]) continue;
 
-      // Check in-memory state first
-      if (this._translations[key]) {
-        continue;
-      }
-
-      // Check persistent cache
       const cached = this._cache.get(targetLanguage, key);
       if (cached) {
-        this._translations = {
-          ...this._translations,
-          [key]: {
-            headline: cached.headline,
-            description: cached.description,
-            instruction: cached.instruction,
-          },
-        };
+        this._translations = { ...this._translations, [key]: toTranslation(cached, warning) };
         continue;
       }
 
-      if (this._translationInProgress.has(key)) {
-        continue;
-      }
-
-      // Mark as in-progress
+      if (this._translationInProgress.has(key)) continue;
       this._translationInProgress.add(key);
 
-      try {
-        const headlineForTranslation = this._getDisplayHeadline(warning);
-
-        const prompt = DEFAULT_AI_PROMPT.replace('{{ target_language }}', targetLanguage)
-          .replace('{{ headline }}', headlineForTranslation)
-          .replace('{{ description }}', warning.description || '')
-          .replace('{{ instruction }}', warning.instruction || '');
-
-        const serviceData: Record<string, unknown> = {
-          instructions: prompt,
-          task_name: 'translate_warning',
-        };
-
-        if (this._config.ai_entity_id) {
-          serviceData.entity_id = this._config.ai_entity_id;
-        }
-
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Service call timed out')), 30000),
+      // Each request is paid, so a second card with the same warning waits for the first one's answer.
+      const requestKey = `${targetLanguage}|${key}`;
+      let request = translationRequests.get(requestKey);
+      if (!request) {
+        request = this._requestTranslation(warning, targetLanguage).finally(() =>
+          translationRequests.delete(requestKey),
         );
-
-        const response = (await Promise.race([
-          this.hass.callService(domain, service, serviceData, undefined, undefined, true),
-          timeoutPromise,
-        ])) as unknown;
-
-        let translatedText: unknown = '';
-        if (response && typeof response === 'object' && 'result' in response) {
-          translatedText = (response as Record<string, unknown>).result as string;
-        } else if (response && typeof response === 'object' && 'response' in response) {
-          translatedText = (response as Record<string, unknown>).response as string;
-        } else if (response && typeof response === 'object' && 'text' in response) {
-          translatedText = (response as Record<string, unknown>).text as string;
-        } else if (response && typeof response === 'object' && 'data' in response) {
-          translatedText = (response as Record<string, unknown>).data as unknown;
-        }
-
-        if (translatedText) {
-          try {
-            let translation: unknown;
-            if (typeof translatedText === 'string') {
-              const jsonMatch = translatedText.match(/\{[\s\S]*\}/);
-              const jsonStr = jsonMatch ? jsonMatch[0] : translatedText;
-              translation = JSON.parse(jsonStr);
-            } else if (typeof translatedText === 'object') {
-              if (
-                'data' in (translatedText as Record<string, unknown>) &&
-                typeof (translatedText as Record<string, unknown>).data === 'string'
-              ) {
-                const innerText = (translatedText as Record<string, unknown>).data as string;
-                const jsonMatch = innerText.match(/\{[\s\S]*\}/);
-                const jsonStr = jsonMatch ? jsonMatch[0] : innerText;
-                translation = JSON.parse(jsonStr);
-              } else {
-                translation = translatedText;
-              }
-            }
-
-            if (translation) {
-              const translationObj = translation as Record<string, string>;
-              const result = {
-                headline: translationObj.headline || warning.headline || '',
-                description: translationObj.description || warning.description || '',
-                instruction: translationObj.instruction || warning.instruction || '',
-              };
-
-              // Update in-memory state
-              this._translations = {
-                ...this._translations,
-                [key]: result,
-              };
-
-              // Save to persistent cache
-              this._cache.set(targetLanguage, key, result);
-            }
-          } catch (e) {
-            console.warn(`NINA-DWD: ${localize(this.hass, 'errors.ai_translation_parse_error')}`, e);
-            // Save original warning text in translations map so we don't keep retrying this request
-            this._translations = {
-              ...this._translations,
-              [key]: {
-                headline: warning.headline || '',
-                description: warning.description || '',
-                instruction: warning.instruction || '',
-              },
-            };
-          }
-        }
-      } catch (e) {
-        const message = e && typeof e === 'object' && 'message' in e ? (e.message as string) : '';
-        if (message.includes('No entity_id provided') || message.includes('no preferred entity set')) {
-          if (!this._hasLoggedTranslationWarning) {
-            console.warn(`NINA-DWD: ${localize(this.hass, 'errors.ai_translation_config_error')}`);
-            this._hasLoggedTranslationWarning = true;
-          }
-        } else {
-          console.error('NINA-DWD: Translation failed', e);
-        }
-        // Save original warning text in translations map so we don't keep retrying this request
-        this._translations = {
-          ...this._translations,
-          [key]: {
-            headline: warning.headline || '',
-            description: warning.description || '',
-            instruction: warning.instruction || '',
-          },
-        };
-      } finally {
-        this._translationInProgress.delete(key);
+        translationRequests.set(requestKey, request);
       }
+      this._translations = { ...this._translations, [key]: await request };
+      this._translationInProgress.delete(key);
 
       // Add a small delay between requests to avoid rate limits
       await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+
+  /** Asks the AI task for one translation. Never rejects: a failure answers with the original text, which is not cached. */
+  private async _requestTranslation(warning: NinaWarning | DwdWarning, targetLanguage: string): Promise<Translation> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const prompt = DEFAULT_AI_PROMPT.replace('{{ target_language }}', targetLanguage)
+        .replace('{{ headline }}', this._getDisplayHeadline(warning))
+        .replace('{{ description }}', warning.description || '')
+        .replace('{{ instruction }}', warning.instruction || '');
+
+      const serviceData: Record<string, unknown> = {
+        instructions: prompt,
+        task_name: 'translate_warning',
+      };
+
+      if (this._config.ai_entity_id) {
+        serviceData.entity_id = this._config.ai_entity_id;
+      }
+
+      const result = await Promise.race([
+        this.hass.callService('ai_task', 'generate_data', serviceData, undefined, undefined, true),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('Service call timed out')), 30000);
+        }),
+      ]);
+
+      // Text, unless the AI task answers structured data. Models like to wrap the JSON in prose or a code block.
+      const data: unknown = result?.response?.data;
+      const answer =
+        typeof data === 'object' ? data : JSON.parse(String(data).match(/\{[\s\S]*\}/)?.[0] ?? String(data));
+      const translation = toTranslation(answer, warning);
+      this._cache.set(targetLanguage, this._getWarningKey(warning), translation);
+      return translation;
+    } catch (e) {
+      const message = e && typeof e === 'object' && 'message' in e ? String(e.message) : '';
+      if (e instanceof SyntaxError) {
+        console.warn(`NINA-DWD: ${localize(this.hass, 'errors.ai_translation_parse_error')}`, e);
+      } else if (message.includes('No entity_id provided') || message.includes('no preferred entity set')) {
+        if (!this._hasLoggedTranslationWarning) {
+          console.warn(`NINA-DWD: ${localize(this.hass, 'errors.ai_translation_config_error')}`);
+          this._hasLoggedTranslationWarning = true;
+        }
+      } else {
+        console.error('NINA-DWD: Translation failed', e);
+      }
+      return toTranslation(undefined, warning);
+    } finally {
+      clearTimeout(timeout);
     }
   }
 

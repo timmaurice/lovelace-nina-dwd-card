@@ -455,12 +455,7 @@ export class NinaDwdCardEditor extends LitElement implements LovelaceCardEditor 
             .schema=${schema}
             .hass=${this.hass}
             .data=${formData}
-            .computeLabel=${(s: { name: string }) => {
-              if (s.name === 'title' || s.name === 'nina_entity_prefix') {
-                return localize(this.hass, `component.nina-dwd-card.editor.${s.name}`);
-              }
-              return localize(this.hass, `component.nina-dwd-card.editor.${s.name}`);
-            }}
+            .computeLabel=${(s: { name: string }) => localize(this.hass, `component.nina-dwd-card.editor.${s.name}`)}
             @value-changed=${this._valueChanged}
           ></ha-form>
           <div class="color-overrides-section">

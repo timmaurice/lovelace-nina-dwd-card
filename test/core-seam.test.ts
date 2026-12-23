@@ -182,13 +182,13 @@ describe('the card on what core publishes', () => {
   });
 
   it('should render a NINA warning from a slot with the published attributes and the action answer', async () => {
-    const slot = 'binary_sensor.kaarst_warning_1';
+    const slot = 'binary_sensor.berlin_warning_1';
     // The slot as the contract says: its published attributes (plus the
     // friendly name Home Assistant adds), named after the slot's name template.
     const attributes: Record<string, unknown> = Object.fromEntries(
       contract.nina.slotAttributes.map((k) => [k, 'mow.DE-1']),
     );
-    attributes.friendly_name = `Kaarst ${contract.nina.slotName!.replace('{slot_id}', '1')}`;
+    attributes.friendly_name = `Berlin ${contract.nina.slotName!.replace('{slot_id}', '1')}`;
     hass.states[slot] = { state: 'on', attributes, last_updated: '2026-11-13T10:00:00+00:00' };
     hass.entities[slot] = { platform: 'nina' };
 
@@ -199,7 +199,7 @@ describe('the card on what core publishes', () => {
       sender: 'Deutscher Wetterdienst',
       severity: 'Severe',
       recommended_actions: 'Fenster schließen.',
-      affected_areas: 'Kaarst',
+      affected_areas: 'Berlin',
       web: 'https://example.invalid',
       id: 'mow.DE-1',
       sent: hoursFromNow(-2),
@@ -210,7 +210,7 @@ describe('the card on what core publishes', () => {
     hass.services = { nina: { [contract.nina.services[0]]: {} } };
     hass.callService = vi.fn().mockResolvedValue({ context: { id: 'c' }, response: { [slot]: sample } }) as never;
 
-    element.setConfig({ type: 'custom:nina-dwd-card', nina_entity_prefix: 'binary_sensor.kaarst_warning' });
+    element.setConfig({ type: 'custom:nina-dwd-card', nina_entity_prefix: 'binary_sensor.berlin_warning' });
     element.hass = hass;
     await settle();
 
