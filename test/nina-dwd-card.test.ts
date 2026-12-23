@@ -3347,7 +3347,7 @@ describe('NinaDwdCard', () => {
       sender: 'Deutscher Wetterdienst',
       severity: 'Severe',
       recommended_actions: 'Fenster schließen.',
-      affected_areas: 'Kaarst',
+      affected_areas: 'Berlin',
       web: '',
       id: 'mow.DE-1',
       sent: hoursFromNow(-2),
@@ -3571,8 +3571,8 @@ describe('NinaDwdCard', () => {
     });
 
     it('should prefer nina.get_details over the slot sensors', async () => {
-      hass.entities[SLOT] = { platform: 'nina', device_id: 'kaarst', translation_key: 'warning' };
-      slotSensors('kaarst', 1, { headline: 'Kurzfassung aus dem Sensor', severity: 'minor' });
+      hass.entities[SLOT] = { platform: 'nina', device_id: 'berlin', translation_key: 'warning' };
+      slotSensors('berlin', 1, { headline: 'Kurzfassung aus dem Sensor', severity: 'minor' });
 
       await mount();
 
