@@ -117,6 +117,7 @@
   },
   "card": {
     "no_warnings": "Keine Warnungen",
+    "data_unavailable": "Warndaten nicht verfügbar",
     "current_warnings": "Aktuelle Warnungen",
     "advance_warnings": "Vorabwarnungen",
     "recommended_actions": "Handlungsempfehlungen",

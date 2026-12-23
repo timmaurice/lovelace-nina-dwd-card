@@ -229,6 +229,7 @@ describe('NinaDwdCard', () => {
     });
 
     it('should render "No Warnings" when no entities are on', async () => {
+      addQuietSources(hass);
       element.hass = hass;
       element.setConfig(config);
       await element.updateComplete;
@@ -239,7 +240,7 @@ describe('NinaDwdCard', () => {
 
     it('should not render anything when hide_when_no_warnings is true and there are no warnings', async () => {
       config.hide_when_no_warnings = true;
-      // The default config has no active warnings
+      addQuietSources(hass);
       element.hass = hass;
       element.setConfig(config);
       await element.updateComplete;
@@ -250,6 +251,7 @@ describe('NinaDwdCard', () => {
     it('should render with reduced opacity in edit mode when it would otherwise be hidden', async () => {
       config.hide_when_no_warnings = true;
       element.editMode = true; // Set edit mode directly
+      addQuietSources(hass);
 
       element.hass = hass;
       element.setConfig(config);
@@ -258,6 +260,56 @@ describe('NinaDwdCard', () => {
       const card = element.shadowRoot?.querySelector<HaCard>('ha-card');
       expect(card).not.toBeNull();
       expect(card?.style.opacity).toBe('0.5');
+    });
+
+    describe('when a source cannot be read', () => {
+      const setState = (id: string, state: string) => (hass.states[id] = { state, attributes: {} });
+      const mount = async (overrides: Partial<NinaDwdCardConfig> = {}) => {
+        element.hass = hass;
+        element.setConfig({ ...config, ...overrides });
+        await element.updateComplete;
+        return [...(element.shadowRoot?.querySelectorAll<HTMLElement>('.no-warnings') ?? [])];
+      };
+
+      beforeEach(() => addQuietSources(hass));
+
+      it.each<[string, () => void, Partial<NinaDwdCardConfig>]>([
+        ['a DWD sensor is unavailable', () => setState('sensor.berlin_current_warning_level', 'unavailable'), {}],
+        ['a DWD sensor has no state', () => delete hass.states['sensor.berlin_advance_warning_level'], {}],
+        ['the DWD device is gone', () => undefined, { dwd_device: 'deleted-device' }],
+        ['no entity matches a NINA prefix', () => undefined, { nina_entity_prefix: 'binary_sensor.nina_warnugn' }],
+        ['all NINA slots are unavailable', () => setState('binary_sensor.nina_warnung_1', 'unavailable'), {}],
+      ])('should say so instead of "No Warnings" and stay visible: %s', async (_, breakSource, overrides) => {
+        breakSource();
+        const lines = await mount({ ...overrides, hide_when_no_warnings: true });
+
+        expect(lines.map((line) => line.textContent?.trim())).toEqual(['Warning data unavailable']);
+        expect(lines[0].getAttribute('style')).toContain('#5f6368');
+        expect(element.getCardSize()).toBeGreaterThan(0);
+      });
+
+      it('should show the warnings of the other source as well', async () => {
+        setState('sensor.berlin_current_warning_level', 'unavailable');
+        hass.states['binary_sensor.nina_warnung_1'] = {
+          state: 'on',
+          attributes: { headline: 'Hochwasser', severity: 'Severe', start: hoursFromNow(-1) },
+        };
+
+        const lines = await mount();
+
+        expect(element.shadowRoot?.querySelectorAll('.warning')).toHaveLength(1);
+        expect(lines.map((line) => line.textContent?.trim())).toEqual(['Warning data unavailable']);
+      });
+
+      it('should not miss what the user left out', async () => {
+        delete hass.entities['sensor.berlin_advance_warning_level'];
+        delete hass.states['sensor.berlin_advance_warning_level'];
+        setState('binary_sensor.nina_warnung_2', 'unavailable');
+
+        expect((await mount()).map((line) => line.textContent?.trim())).toEqual(['No Warnings']);
+        const dwdOnly = await mount({ nina_entity_prefix: undefined });
+        expect(dwdOnly.map((line) => line.textContent?.trim())).toEqual(['No Warnings']);
+      });
     });
 
     it('should render a NINA warning', async () => {
@@ -2938,6 +2990,7 @@ describe('NinaDwdCard', () => {
 
     // Nothing is rendered, so claiming a row leaves a phantom gap in masonry.
     it('should report no size when the card hides itself', async () => {
+      addQuietSources(hass);
       element.hass = hass;
       element.setConfig({
         type: 'custom:nina-dwd-card',
