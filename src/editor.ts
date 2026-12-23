@@ -312,6 +312,9 @@ export class NinaDwdCardEditor extends LitElement implements LovelaceCardEditor 
           if (item.name === 'show_nina_area' && !hasNinaAreas) {
             return acc;
           }
+          if (item.name === 'description_max_length' && this._config.hide_description) {
+            return acc;
+          }
           if (
             item.name === 'show_map_without_warnings' &&
             this._config.dwd_map_position !== 'above' &&
