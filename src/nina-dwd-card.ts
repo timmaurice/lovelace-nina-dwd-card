@@ -842,13 +842,6 @@ export class NinaDwdCard extends LitElement {
     this._closeLargeMap();
   };
 
-  private _handleDialogClick(e: Event) {
-    // Close on backdrop click (dialog element itself)
-    if (e.target === e.currentTarget) {
-      this._showLargeMap = false;
-    }
-  }
-
   private _renderSeparateView(
     ninaWarnings: NinaWarning[],
     dwdCurrentWarnings: DwdWarning[],
