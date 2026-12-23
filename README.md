@@ -112,6 +112,7 @@ You can now add the card to your dashboard.
 | `hide_on_level_below`       | number         | `(none)`     | Filters out warnings that are below the selected severity threshold (e.g., 2 for Moderate).                                 |
 | `hide_headlines_containing` | list           | `(none)`     | Hides warnings whose headline contains one of these fragments (case-insensitive), e.g. `Hitze`.                             |
 | `show_nina_area`            | boolean        | `false`      | Shows the NINA warning area(s) of a warning. For admins each area links to its NINA device.                                 |
+| `hide_description`          | boolean        | `false`      | Hides the warning text. A warning without a headline still shows the start of its text as the headline.                     |
 | `hide_instructions`         | boolean        | `false`      | Hides the recommended actions ("Handlungsempfehlungen") for each warning.                                                   |
 | `expand_instructions`       | boolean        | `false`      | Shows the recommended actions unfolded instead of collapsed.                                                                |
 | `hide_footer`               | boolean        | `false`      | Hides the footer containing the source and info icon.                                                                       |
@@ -162,6 +163,7 @@ hide_headlines_containing: # Hides warnings whose headline contains one of these
   - Hitze
   - Frost
 show_nina_area: true # Shows which NINA area each warning belongs to
+hide_description: false
 hide_instructions: false
 expand_instructions: true # Recommended actions start unfolded
 hide_footer: false

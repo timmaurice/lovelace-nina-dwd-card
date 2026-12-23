@@ -85,6 +85,8 @@ export interface NinaDwdCardConfig extends LovelaceCardConfig {
   suppress_warning_text?: boolean;
   show_map_without_warnings?: boolean;
   hide_when_no_warnings?: boolean;
+  /** A warning without a headline still shows its description, as the headline. */
+  hide_description?: boolean;
   hide_instructions?: boolean;
   expand_instructions?: boolean;
   hide_footer?: boolean;

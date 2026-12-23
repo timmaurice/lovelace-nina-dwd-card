@@ -101,6 +101,10 @@ const SCHEMA = [
         selector: { boolean: {} },
       },
       {
+        name: 'hide_description',
+        selector: { boolean: {} },
+      },
+      {
         name: 'hide_instructions',
         selector: { boolean: {} },
       },

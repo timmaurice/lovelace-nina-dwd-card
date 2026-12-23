@@ -406,27 +406,31 @@ export class NinaDwdCard extends LitElement {
           </div>
           ${this._renderAreas(warning)}
           <div class="time">${formatTime(warning, this.hass)}</div>
-          <div class="description">
-            ${unsafeHTML(sanitizeHtml(processedDescription))}
-            ${
-              isTruncated
-                ? html`
-                    <button
-                      type="button"
-                      class="expand-button"
-                      aria-expanded=${this._expandedWarnings.has(seenKey) ? 'true' : 'false'}
-                      @click=${() => this._toggleExpand(seenKey)}
-                    >
-                      ${
-                        this._expandedWarnings.has(seenKey)
-                          ? localize(this.hass, 'card.show_less')
-                          : localize(this.hass, 'card.show_more')
-                      }
-                    </button>
-                  `
-                : ''
-            }
-          </div>
+          ${
+            this._config.hide_description
+              ? ''
+              : html`<div class="description">
+                  ${unsafeHTML(sanitizeHtml(processedDescription))}
+                  ${
+                    isTruncated
+                      ? html`
+                          <button
+                            type="button"
+                            class="expand-button"
+                            aria-expanded=${this._expandedWarnings.has(seenKey) ? 'true' : 'false'}
+                            @click=${() => this._toggleExpand(seenKey)}
+                          >
+                            ${
+                              this._expandedWarnings.has(seenKey)
+                                ? localize(this.hass, 'card.show_less')
+                                : localize(this.hass, 'card.show_more')
+                            }
+                          </button>
+                        `
+                      : ''
+                  }
+                </div>`
+          }
           ${
             'level' in warning &&
             mapUrl &&
