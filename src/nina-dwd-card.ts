@@ -84,6 +84,9 @@ const CARD_SIZE_PER_WARNING = 3;
 /** Grid rows a standalone map takes up, used by `getCardSize`. */
 const CARD_SIZE_MAP = 4;
 
+/** How long the card ignores `hass` updates that do not concern it. */
+const MAX_RENDER_AGE_MS = 60 * 1000;
+
 /** Upper bound for the expiry re-render timer (six hours). */
 const MAX_EXPIRY_TIMER_MS = 6 * 60 * 60 * 1000;
 
@@ -169,6 +172,9 @@ export class NinaDwdCard extends LitElement {
   private _error: string | undefined;
   private _cache = translationCache;
   private _hasLoggedTranslationWarning = false;
+  /** Every entity id the card has looked up, found or not. See `shouldUpdate`. */
+  private _readEntities = new Set<string>();
+  private _updatedAt = 0;
   private _expiryTimer: ReturnType<typeof setTimeout> | undefined;
   /** Set when the expiry timer has to be rescheduled without a `hass` change. */
   private _expiryRefreshPending = false;
@@ -491,7 +497,28 @@ export class NinaDwdCard extends LitElement {
     this.requestUpdate();
   }
 
+  /** Reads an entity and remembers it, so that `shouldUpdate` renders again when it changes, appears or vanishes. */
+  private _readState(entityId: string): HomeAssistant['states'][string] | undefined {
+    this._readEntities.add(entityId);
+    return this.hass.states[entityId];
+  }
+
+  /**
+   * Home Assistant replaces `hass` on every state change in the instance. Only a change to an entity the
+   * card has read, or to anything in `hass` besides the states (registries, locale, theme), matters here.
+   * The time does too ("today", the map image, a failed details call to retry), so one update a minute passes.
+   */
+  protected shouldUpdate(changedProperties: Map<string | number | symbol, unknown>): boolean {
+    const old = changedProperties.get('hass') as HomeAssistant | undefined;
+    if (!old || changedProperties.size > 1 || Date.now() - this._updatedAt >= MAX_RENDER_AGE_MS) return true;
+    return (
+      (Object.keys(this.hass) as (keyof HomeAssistant)[]).some((k) => k !== 'states' && old[k] !== this.hass[k]) ||
+      [...this._readEntities].some((entityId) => old.states[entityId] !== this.hass.states[entityId])
+    );
+  }
+
   protected updated(changedProperties: Map<string | number | symbol, unknown>): void {
+    this._updatedAt = Date.now();
     if (changedProperties.has('_showLargeMap')) {
       // Move focus into the lightbox so Escape works, and back to the map when it closes.
       if (this._showLargeMap) {
@@ -725,7 +752,7 @@ export class NinaDwdCard extends LitElement {
     return (
       this._getNinaPrefixes().some((prefix) => !slots.some((s) => s.prefix === prefix && isReadable(s.stateObj))) ||
       (!!this._config.dwd_device &&
-        (dwdSensors.length === 0 || dwdSensors.some((entityId) => !isReadable(this.hass.states[entityId]))))
+        (dwdSensors.length === 0 || dwdSensors.some((entityId) => !isReadable(this._readState(entityId)))))
     );
   }
 
@@ -796,7 +823,7 @@ export class NinaDwdCard extends LitElement {
 
     // If a zone entity is configured, try to get coordinates from it
     if (this._config.map_pin_zone) {
-      const zoneState = this.hass.states[this._config.map_pin_zone];
+      const zoneState = this._readState(this._config.map_pin_zone);
       if (zoneState) {
         lat = zoneState.attributes.latitude;
         lon = zoneState.attributes.longitude;
@@ -1011,7 +1038,7 @@ export class NinaDwdCard extends LitElement {
   private _getNinaSlots(): { prefix: string; entityId: string; stateObj: HomeAssistant['states'][string] }[] {
     return this._getNinaPrefixes().flatMap((prefix) =>
       Array.from({ length: MAX_WARNING_SLOTS }, (_, i) => {
-        const entityId = [`${prefix}_${i + 1}`, `${prefix}${i + 1}`].find((id) => this.hass.states[id]) ?? '';
+        const entityId = [`${prefix}_${i + 1}`, `${prefix}${i + 1}`].find((id) => this._readState(id)) ?? '';
         return { prefix, entityId, stateObj: this.hass.states[entityId] };
       }).filter(({ stateObj }) => !!stateObj),
     );
@@ -1036,7 +1063,7 @@ export class NinaDwdCard extends LitElement {
       const key: unknown = entity?.translation_key;
       if (entity?.device_id !== deviceId || entity.platform !== 'nina' || typeof key !== 'string') continue;
       if (!NINA_SLOT_SENSOR_FIELDS.has(key) || /(\d+)$/.exec(id)?.[1] !== slot) continue;
-      const state = this.hass.states[id]?.state;
+      const state = this._readState(id)?.state;
       if (state && state !== 'unavailable' && state !== 'unknown') values[key] = state;
     }
     return values;
@@ -1185,7 +1212,7 @@ export class NinaDwdCard extends LitElement {
     const warnings: DwdWarning[] = [];
     if (!entityId) return warnings;
 
-    const stateObj = this.hass.states[entityId];
+    const stateObj = this._readState(entityId);
     if (!stateObj || stateObj.state === '0') return warnings;
 
     // The state of the sensor indicates the highest warning level, not the number of warnings.

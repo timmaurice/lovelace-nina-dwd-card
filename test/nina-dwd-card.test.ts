@@ -3168,20 +3168,58 @@ describe('NinaDwdCard', () => {
       hass.states['binary_sensor.nina_warnung_1'] = ninaWarning('Amtliche WARNUNG vor STURM');
     });
 
-    // The card renders on every `hass` swap. A `shouldUpdate` gate that compares
-    // only the entities the card currently resolves cannot see a change that
-    // makes an entity resolvable in the first place - a registry entry arriving,
-    // an entity vanishing - and it silently freezes the map's cache buster.
-    it('should re-render on an unrelated hass update', async () => {
+    // Home Assistant swaps `hass` on every state change in the instance.
+    it('should ignore unrelated hass updates for up to a minute', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        element.hass = hass;
+        element.setConfig(config);
+        await element.updateComplete;
+
+        const spy = renderSpy();
+        const unrelatedUpdate = async (state: string) => {
+          element.hass = {
+            ...element.hass,
+            states: { ...element.hass.states, 'light.kitchen': { state, attributes: {} } },
+          } as HomeAssistant;
+          await element.updateComplete;
+        };
+        for (let n = 0; n < 5; n++) await unrelatedUpdate(String(n));
+        expect(spy).not.toHaveBeenCalled();
+
+        // "Today" and the map image go stale without a state change.
+        vi.setSystemTime(Date.now() + 61_000);
+        await unrelatedUpdate('on');
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each<[string, (h: HomeAssistant) => HomeAssistant]>([
+      [
+        'a slot that did not exist yet',
+        (h) => ({ ...h, states: { ...h.states, 'binary_sensor.nina_warnung_7': ninaWarning('Hochwasser') } }),
+      ],
+      [
+        'the map pin zone',
+        (h) => ({ ...h, states: { ...h.states, 'zone.home': { attributes: { latitude: 50.5, longitude: 9 } } } }),
+      ],
+      ['the theme', (h) => ({ ...h, themes: { darkMode: true, themes: {} } })],
+      ['the locale', (h) => ({ ...h, locale: { ...h.locale, time_format: '12' } })],
+    ])('should re-render for %s', async (_, change) => {
       element.hass = hass;
-      element.setConfig(config);
+      element.setConfig({
+        ...config,
+        dwd_map_land: 'hes',
+        dwd_map_position: 'above',
+        show_map_without_warnings: true,
+        map_pin_zone: 'zone.home',
+      });
       await element.updateComplete;
 
       const spy = renderSpy();
-      element.hass = {
-        ...hass,
-        states: { ...hass.states, 'light.kitchen': { state: 'on', attributes: {} } },
-      } as HomeAssistant;
+      element.hass = change(hass);
       await element.updateComplete;
 
       expect(spy).toHaveBeenCalled();
