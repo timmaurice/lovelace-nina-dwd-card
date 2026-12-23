@@ -26,6 +26,7 @@ import {
 import { localize } from './localize';
 import { sanitizeHtml } from './sanitize';
 import { MAP_DATA, MapData } from './map-data';
+import { pinPercent } from './map-utils';
 import cardStyles from './styles/card.styles.scss';
 import { EVENT_CODE_ICONS } from './icons';
 import { translationCache } from './translation-cache';
@@ -751,17 +752,8 @@ export class NinaDwdCard extends LitElement {
       return '';
     }
 
-    const { bounds, padding } = mapData;
-    const xNorm = (lon - bounds.minLon) / (bounds.maxLon - bounds.minLon);
-    const yNorm = (lat - bounds.minLat) / (bounds.maxLat - bounds.minLat);
-
-    const usableWidth = 100 - padding.left - padding.right;
-    const usableHeight = 100 - padding.top - padding.bottom;
-
-    const xPercent = padding.left + xNorm * usableWidth;
-    const yPercent = padding.top + (1 - yNorm) * usableHeight;
-
-    return `left: ${xPercent}%; top: ${yPercent}%;`;
+    const { x, y } = pinPercent(lat, lon, mapData);
+    return `left: ${x}%; top: ${y}%;`;
   }
 
   private _renderMap(
