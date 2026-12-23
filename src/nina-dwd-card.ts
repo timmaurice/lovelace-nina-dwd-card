@@ -60,7 +60,7 @@ const SEVERITY_COLORS_DARK: Record<number, string> = {
   4: '#ff80ab' /* Extreme */,
 };
 
-/** Number of warning slots probed per NINA prefix and per DWD sensor. */
+/** Number of warning slots probed per NINA prefix. */
 const MAX_WARNING_SLOTS = 20;
 
 /** Where the keys of warnings marked as seen live, per device. */
@@ -1274,20 +1274,13 @@ export class NinaDwdCard extends LitElement {
     if (!stateObj || stateObj.state === '0') return warnings;
 
     // The state of the sensor indicates the highest warning level, not the number of warnings.
-    // We iterate until we no longer find warning attributes.
-    for (let i = 1; i <= MAX_WARNING_SLOTS; i++) {
-      const rawHeadline = stateObj.attributes[`warning_${i}_headline`];
-      // An absent or empty headline attribute marks the end of the list. A
-      // headline that is present but not a string does not: the warning exists,
-      // it is just malformed, so it is kept and rendered without a headline.
-      if (rawHeadline === undefined || rawHeadline === null || rawHeadline === '') {
-        break;
-      }
-
+    // The list ends where the headline attribute is absent. A headline that is there but empty or
+    // malformed does not end it: that warning exists, so it is kept and rendered without a headline.
+    for (let i = 1; `warning_${i}_headline` in stateObj.attributes; i++) {
       // The DWD attributes are as untyped as the NINA ones, so they are narrowed
       // at the same boundary. Anything that is not a string counts as absent.
       warnings.push({
-        headline: asOptionalString(rawHeadline),
+        headline: asOptionalString(stateObj.attributes[`warning_${i}_headline`]),
         description: asOptionalString(stateObj.attributes[`warning_${i}_description`]),
         entity_id: entityId,
         level: stateObj.attributes[`warning_${i}_level`],

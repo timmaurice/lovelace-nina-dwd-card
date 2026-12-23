@@ -822,6 +822,32 @@ describe('NinaDwdCard', () => {
       expect(headlines).toContain('A DWD warning with an array headline.');
     });
 
+    it.each(['', null])('should still render the DWD warnings after one with the headline %j', async (headline) => {
+      addQuietSources(hass);
+      hass.states['sensor.berlin_current_warning_level'] = {
+        state: '3',
+        attributes: {
+          warning_count: 2,
+          warning_1_headline: headline,
+          warning_1_description: 'Es tritt leichter Frost auf.',
+          warning_1_level: 1,
+          warning_1_start: hoursFromNow(-1),
+          warning_2_headline: 'UNWETTERWARNUNG vor ORKANBÖEN',
+          warning_2_level: 3,
+          warning_2_start: hoursFromNow(-1),
+        },
+      };
+
+      element.hass = hass;
+      element.setConfig(config);
+      await element.updateComplete;
+
+      const headlines = [...(element.shadowRoot?.querySelectorAll('.headline') ?? [])].map((h) =>
+        h.textContent?.trim(),
+      );
+      expect(headlines).toEqual(['UNWETTERWARNUNG vor ORKANBÖEN', 'Es tritt leichter Frost auf.']);
+    });
+
     it('should not hide a warning whose headline is malformed when a filter is configured', async () => {
       hass.states['binary_sensor.nina_warnung_1'] = {
         state: 'on',
