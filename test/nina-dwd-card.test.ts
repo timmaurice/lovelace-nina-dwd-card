@@ -1918,6 +1918,37 @@ describe('NinaDwdCard', () => {
       expect(headline?.textContent?.trim()).toBe('Starkregen');
     });
 
+    it('should show no description when hide_description is set', async () => {
+      const common = { severity: 'Minor', start: new Date().toISOString() };
+      const text = 'A long description that is longer than the maximum length.';
+      hass.states['binary_sensor.nina_warnung_1'] = {
+        state: 'on',
+        attributes: { ...common, headline: 'Same headline', description: text, instruction: 'Stay inside.' },
+      };
+      hass.states['binary_sensor.nina_warnung_2'] = {
+        state: 'on',
+        attributes: { ...common, headline: 'Same headline', description: 'Another warning.' },
+      };
+      hass.states['binary_sensor.nina_warnung_3'] = {
+        state: 'on',
+        attributes: { ...common, description: 'No headline, only this text.' },
+      };
+
+      element.hass = hass;
+      element.setConfig({ ...config, hide_description: true, description_max_length: 10 });
+      await element.updateComplete;
+
+      const root = element.shadowRoot!;
+      expect(root.querySelectorAll('.description, .expand-button')).toHaveLength(0);
+      expect(root.querySelector('.instruction')?.textContent).toContain('Stay inside.');
+      // Hiding the text neither merges two different warnings nor leaves one without a name.
+      expect([...root.querySelectorAll('.headline')].map((h) => h.textContent?.trim())).toEqual([
+        'Same headline',
+        'Same headline',
+        'No headline, only this text.',
+      ]);
+    });
+
     it('should truncate description when description_max_length is set', async () => {
       const longDescription = 'This is a very long description that should be truncated when the max length is set.';
       hass.states['binary_sensor.nina_warnung_1'] = {

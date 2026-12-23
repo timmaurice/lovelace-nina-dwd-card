@@ -101,6 +101,10 @@ const SCHEMA = [
         selector: { boolean: {} },
       },
       {
+        name: 'hide_description',
+        selector: { boolean: {} },
+      },
+      {
         name: 'hide_instructions',
         selector: { boolean: {} },
       },
@@ -306,6 +310,9 @@ export class NinaDwdCardEditor extends LitElement implements LovelaceCardEditor 
             return acc;
           }
           if (item.name === 'show_nina_area' && !hasNinaAreas) {
+            return acc;
+          }
+          if (item.name === 'description_max_length' && this._config.hide_description) {
             return acc;
           }
           if (

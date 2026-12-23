@@ -14,7 +14,7 @@ const findMapOptions = (schema: Record<string, unknown>[], name: string): { valu
   return undefined;
 };
 
-const renderOptions = async (language: string): Promise<{ value: string }[] | undefined> => {
+const renderSchema = async (language: string, config = {}): Promise<Record<string, unknown>[]> => {
   const editor = document.createElement('nina-dwd-card-editor') as HTMLElement & {
     hass: unknown;
     setConfig: (c: unknown) => void;
@@ -22,14 +22,16 @@ const renderOptions = async (language: string): Promise<{ value: string }[] | un
     shadowRoot: ShadowRoot;
   };
   editor.hass = { language, states: {}, entities: {}, localize: () => '' };
-  editor.setConfig({ type: 'custom:nina-dwd-card', dwd_map_type: 'state', dwd_map_land: 'de' });
+  editor.setConfig({ type: 'custom:nina-dwd-card', dwd_map_type: 'state', dwd_map_land: 'de', ...config });
   document.body.appendChild(editor);
   await editor.updateComplete;
   const form = editor.shadowRoot.querySelector('ha-form') as unknown as { schema: Record<string, unknown>[] };
-  const options = findMapOptions(form.schema, 'dwd_map_land');
   editor.remove();
-  return options;
+  return form.schema;
 };
+
+const renderOptions = async (language: string): Promise<{ value: string }[] | undefined> =>
+  findMapOptions(await renderSchema(language), 'dwd_map_land');
 
 describe('Editor DWD map options', () => {
   it('lists the map options for a language without its own translation', async () => {
@@ -37,5 +39,14 @@ describe('Editor DWD map options', () => {
     const en = await renderOptions('en');
     expect(en?.length).toBeGreaterThan(0);
     expect(fr).toEqual(en);
+  });
+});
+
+describe('Editor description length', () => {
+  it('offers the length only while the description is shown', async () => {
+    expect(JSON.stringify(await renderSchema('en'))).toContain('description_max_length');
+    const hidden = JSON.stringify(await renderSchema('en', { hide_description: true, description_max_length: 80 }));
+    expect(hidden).not.toContain('description_max_length');
+    expect(hidden).toContain('hide_description');
   });
 });
