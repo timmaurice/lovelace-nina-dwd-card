@@ -29,7 +29,7 @@ import { MAP_DATA, MapData } from './map-data';
 import { pinPercent } from './map-utils';
 import cardStyles from './styles/card.styles.scss';
 import { EVENT_CODE_ICONS } from './icons';
-import { translationCache } from './translation-cache';
+import { translationCache, TranslationEntry } from './translation-cache';
 
 /**
  * Severity colours per theme. The light palette is tuned for a white card
@@ -138,13 +138,31 @@ const dwdSensorKind = (entityId: string, entity?: { translation_key?: string }):
 const DEFAULT_AI_PROMPT = `Translate the following warning details to {{ target_language }}. Return ONLY a JSON object with keys: headline, description, instruction (if present). 
 Headline: {{ headline }} Description: {{ description }} Instruction: {{ instruction }}`;
 
+type Translation = Omit<TranslationEntry, 'timestamp'>;
+
+/** Translation requests on their way, by target language and warning. Shared by every card on the page. */
+const translationRequests = new Map<string, Promise<Translation>>();
+
+/**
+ * Narrows a translation to text. The model can answer anything, and so can a cache written from such an
+ * answer; a field that is not text would throw in render(), so the original stands in for it.
+ */
+const toTranslation = (raw: unknown, warning: NinaWarning | DwdWarning): Translation => {
+  const fields = (raw ?? {}) as Record<string, unknown>;
+  return {
+    headline: asOptionalString(fields.headline) || warning.headline || '',
+    description: asOptionalString(fields.description) || warning.description || '',
+    instruction: asOptionalString(fields.instruction) || warning.instruction || '',
+  };
+};
+
 export class NinaDwdCard extends LitElement {
   @property({ attribute: false }) public hass!: HomeAssistant;
   @state() private _config!: NinaDwdCardConfig;
   @state() private _editMode = false;
   @state() private _warnings: (NinaWarning | DwdWarning)[] = [];
   @state() private _showLargeMap = false;
-  @state() private _translations: Record<string, { headline: string; description: string; instruction: string }> = {};
+  @state() private _translations: Record<string, Translation> = {};
   @state() private _expandedWarnings: Set<string> = new Set();
   @state() private _seen: Set<string> = readSeen();
   private _translationInProgress = new Set<string>();
@@ -1501,150 +1519,84 @@ export class NinaDwdCard extends LitElement {
     if (!this._config.enable_translation || !this.hass) return;
 
     const targetLanguage = this._config.translation_target || 'English';
-    const [domain, service] = ['ai_task', 'generate_data'];
 
     for (const warning of warnings) {
       const key = this._getWarningKey(warning);
+      if (this._translations[key]) continue;
 
-      // Check in-memory state first
-      if (this._translations[key]) {
-        continue;
-      }
-
-      // Check persistent cache
       const cached = this._cache.get(targetLanguage, key);
       if (cached) {
-        this._translations = {
-          ...this._translations,
-          [key]: {
-            headline: cached.headline,
-            description: cached.description,
-            instruction: cached.instruction,
-          },
-        };
+        this._translations = { ...this._translations, [key]: toTranslation(cached, warning) };
         continue;
       }
 
-      if (this._translationInProgress.has(key)) {
-        continue;
-      }
-
-      // Mark as in-progress
+      if (this._translationInProgress.has(key)) continue;
       this._translationInProgress.add(key);
 
-      try {
-        const headlineForTranslation = this._getDisplayHeadline(warning);
-
-        const prompt = DEFAULT_AI_PROMPT.replace('{{ target_language }}', targetLanguage)
-          .replace('{{ headline }}', headlineForTranslation)
-          .replace('{{ description }}', warning.description || '')
-          .replace('{{ instruction }}', warning.instruction || '');
-
-        const serviceData: Record<string, unknown> = {
-          instructions: prompt,
-          task_name: 'translate_warning',
-        };
-
-        if (this._config.ai_entity_id) {
-          serviceData.entity_id = this._config.ai_entity_id;
-        }
-
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Service call timed out')), 30000),
+      // Each request is paid, so a second card with the same warning waits for the first one's answer.
+      const requestKey = `${targetLanguage}|${key}`;
+      let request = translationRequests.get(requestKey);
+      if (!request) {
+        request = this._requestTranslation(warning, targetLanguage).finally(() =>
+          translationRequests.delete(requestKey),
         );
-
-        const response = (await Promise.race([
-          this.hass.callService(domain, service, serviceData, undefined, undefined, true),
-          timeoutPromise,
-        ])) as unknown;
-
-        let translatedText: unknown = '';
-        if (response && typeof response === 'object' && 'result' in response) {
-          translatedText = (response as Record<string, unknown>).result as string;
-        } else if (response && typeof response === 'object' && 'response' in response) {
-          translatedText = (response as Record<string, unknown>).response as string;
-        } else if (response && typeof response === 'object' && 'text' in response) {
-          translatedText = (response as Record<string, unknown>).text as string;
-        } else if (response && typeof response === 'object' && 'data' in response) {
-          translatedText = (response as Record<string, unknown>).data as unknown;
-        }
-
-        if (translatedText) {
-          try {
-            let translation: unknown;
-            if (typeof translatedText === 'string') {
-              const jsonMatch = translatedText.match(/\{[\s\S]*\}/);
-              const jsonStr = jsonMatch ? jsonMatch[0] : translatedText;
-              translation = JSON.parse(jsonStr);
-            } else if (typeof translatedText === 'object') {
-              if (
-                'data' in (translatedText as Record<string, unknown>) &&
-                typeof (translatedText as Record<string, unknown>).data === 'string'
-              ) {
-                const innerText = (translatedText as Record<string, unknown>).data as string;
-                const jsonMatch = innerText.match(/\{[\s\S]*\}/);
-                const jsonStr = jsonMatch ? jsonMatch[0] : innerText;
-                translation = JSON.parse(jsonStr);
-              } else {
-                translation = translatedText;
-              }
-            }
-
-            if (translation) {
-              const translationObj = translation as Record<string, string>;
-              const result = {
-                headline: translationObj.headline || warning.headline || '',
-                description: translationObj.description || warning.description || '',
-                instruction: translationObj.instruction || warning.instruction || '',
-              };
-
-              // Update in-memory state
-              this._translations = {
-                ...this._translations,
-                [key]: result,
-              };
-
-              // Save to persistent cache
-              this._cache.set(targetLanguage, key, result);
-            }
-          } catch (e) {
-            console.warn(`NINA-DWD: ${localize(this.hass, 'errors.ai_translation_parse_error')}`, e);
-            // Save original warning text in translations map so we don't keep retrying this request
-            this._translations = {
-              ...this._translations,
-              [key]: {
-                headline: warning.headline || '',
-                description: warning.description || '',
-                instruction: warning.instruction || '',
-              },
-            };
-          }
-        }
-      } catch (e) {
-        const message = e && typeof e === 'object' && 'message' in e ? (e.message as string) : '';
-        if (message.includes('No entity_id provided') || message.includes('no preferred entity set')) {
-          if (!this._hasLoggedTranslationWarning) {
-            console.warn(`NINA-DWD: ${localize(this.hass, 'errors.ai_translation_config_error')}`);
-            this._hasLoggedTranslationWarning = true;
-          }
-        } else {
-          console.error('NINA-DWD: Translation failed', e);
-        }
-        // Save original warning text in translations map so we don't keep retrying this request
-        this._translations = {
-          ...this._translations,
-          [key]: {
-            headline: warning.headline || '',
-            description: warning.description || '',
-            instruction: warning.instruction || '',
-          },
-        };
-      } finally {
-        this._translationInProgress.delete(key);
+        translationRequests.set(requestKey, request);
       }
+      this._translations = { ...this._translations, [key]: await request };
+      this._translationInProgress.delete(key);
 
       // Add a small delay between requests to avoid rate limits
       await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+
+  /** Asks the AI task for one translation. Never rejects: a failure answers with the original text, which is not cached. */
+  private async _requestTranslation(warning: NinaWarning | DwdWarning, targetLanguage: string): Promise<Translation> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const prompt = DEFAULT_AI_PROMPT.replace('{{ target_language }}', targetLanguage)
+        .replace('{{ headline }}', this._getDisplayHeadline(warning))
+        .replace('{{ description }}', warning.description || '')
+        .replace('{{ instruction }}', warning.instruction || '');
+
+      const serviceData: Record<string, unknown> = {
+        instructions: prompt,
+        task_name: 'translate_warning',
+      };
+
+      if (this._config.ai_entity_id) {
+        serviceData.entity_id = this._config.ai_entity_id;
+      }
+
+      const result = await Promise.race([
+        this.hass.callService('ai_task', 'generate_data', serviceData, undefined, undefined, true),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error('Service call timed out')), 30000);
+        }),
+      ]);
+
+      // Text, unless the AI task answers structured data. Models like to wrap the JSON in prose or a code block.
+      const data: unknown = result?.response?.data;
+      const answer =
+        typeof data === 'object' ? data : JSON.parse(String(data).match(/\{[\s\S]*\}/)?.[0] ?? String(data));
+      const translation = toTranslation(answer, warning);
+      this._cache.set(targetLanguage, this._getWarningKey(warning), translation);
+      return translation;
+    } catch (e) {
+      const message = e && typeof e === 'object' && 'message' in e ? String(e.message) : '';
+      if (e instanceof SyntaxError) {
+        console.warn(`NINA-DWD: ${localize(this.hass, 'errors.ai_translation_parse_error')}`, e);
+      } else if (message.includes('No entity_id provided') || message.includes('no preferred entity set')) {
+        if (!this._hasLoggedTranslationWarning) {
+          console.warn(`NINA-DWD: ${localize(this.hass, 'errors.ai_translation_config_error')}`);
+          this._hasLoggedTranslationWarning = true;
+        }
+      } else {
+        console.error('NINA-DWD: Translation failed', e);
+      }
+      return toTranslation(undefined, warning);
+    } finally {
+      clearTimeout(timeout);
     }
   }
 

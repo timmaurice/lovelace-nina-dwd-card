@@ -925,7 +925,7 @@ describe('NinaDwdCard', () => {
         },
       };
       hass.callService = vi.fn().mockResolvedValue({
-        result: JSON.stringify({ headline: 'Official storm warning', description: 'It is stormy.' }),
+        response: { data: { headline: 'Official storm warning', description: 'It is stormy.' } },
       });
       element.hass = hass;
       element.setConfig({ ...config, enable_translation: true, ai_entity_id: 'ai_task.test' });
@@ -1864,10 +1864,7 @@ describe('NinaDwdCard', () => {
       };
 
       const callServiceMock = vi.fn().mockResolvedValue({
-        result: JSON.stringify({
-          headline: 'Translated Headline',
-          description: 'Translated Description',
-        }),
+        response: { data: { headline: 'Translated Headline', description: 'Translated Description' } },
       });
       hass.callService = callServiceMock as unknown as HomeAssistant['callService'];
 
@@ -1940,47 +1937,7 @@ describe('NinaDwdCard', () => {
       consoleErrorSpy.mockRestore();
     });
 
-    it('should handle object response from translation service', async () => {
-      hass.states['sensor.nina_warning_1'] = {
-        state: 'on',
-        attributes: {
-          headline: 'Original Headline',
-          description: 'Original Description',
-          sender: 'Test Sender',
-          severity: 'Minor',
-          start: new Date().toISOString(),
-        },
-      };
-
-      const callServiceMock = vi.fn().mockResolvedValue({
-        data: {
-          headline: 'Translated Headline',
-          description: 'Translated Description',
-          instruction: 'Translated Instruction',
-        },
-      });
-      hass.callService = callServiceMock as unknown as HomeAssistant['callService'];
-
-      element.hass = hass;
-      element.setConfig({
-        ...NinaDwdCard.getStubConfig(),
-        enable_translation: true,
-        nina_entity_prefix: 'sensor.nina_warning',
-      });
-
-      await element.updateComplete;
-
-      // Wait for async translation
-      await vi.advanceTimersByTimeAsync(1500);
-      await element.updateComplete;
-
-      expect(callServiceMock).toHaveBeenCalled();
-
-      const warning = element.shadowRoot?.querySelector('.warning');
-      expect(warning?.innerHTML).toContain('Translated Headline');
-    });
-
-    it('should handle nested object response with data string', async () => {
+    it('should find the JSON in a text answer', async () => {
       hass.states['sensor.nina_warning_1'] = {
         state: 'on',
         attributes: {
@@ -1994,11 +1951,7 @@ describe('NinaDwdCard', () => {
 
       const callServiceMock = vi.fn().mockResolvedValue({
         response: {
-          data: JSON.stringify({
-            headline: 'Nested Translated Headline',
-            description: 'Nested Translated Description',
-            instruction: 'Nested Translated Instruction',
-          }),
+          data: `Here you go:\n\`\`\`json\n${JSON.stringify({ headline: 'Nested Translated Headline' })}\n\`\`\``,
         },
       });
       hass.callService = callServiceMock as unknown as HomeAssistant['callService'];
@@ -2045,6 +1998,59 @@ describe('NinaDwdCard', () => {
       const translated = callServiceMock.mock.calls.filter(([domain]) => domain === 'ai_task');
       expect(translated).toHaveLength(1);
       expect(element.shadowRoot?.querySelectorAll('.warning')).toHaveLength(1);
+    });
+
+    // A headline that is no text threw in render(), which froze the card, and the cache brought it back for a day.
+    it('should not let a malformed translation, new or cached, stop the card', async () => {
+      const warn = (headline: string) => ({
+        state: 'on',
+        attributes: { headline, description: 'Text', severity: 'Severe', start: hoursFromNow(-1) },
+      });
+      const headlines = () =>
+        [...(element.shadowRoot?.querySelectorAll('.headline') ?? [])].map((h) => h.textContent?.trim());
+      const bad = { headline: ['a', 'b'], description: 'Translated', instruction: 7 };
+      hass.states['binary_sensor.nina_warnung_1'] = warn('Sturm');
+      translationCache.set('English', 'Hochwasser|Text|', bad as never);
+      hass.callService = vi.fn().mockResolvedValue({ response: { data: bad } }) as never;
+
+      element.hass = hass;
+      element.setConfig({ ...config, enable_translation: true });
+      await element.updateComplete;
+      await vi.runAllTimersAsync();
+      expect(headlines()).toEqual(['Sturm']);
+
+      element.hass = { ...hass, states: { ...hass.states, 'binary_sensor.nina_warnung_2': warn('Hochwasser') } };
+      await element.updateComplete;
+      await vi.runAllTimersAsync();
+      expect(headlines()).toEqual(['Sturm', 'Hochwasser']);
+      const descriptions = [...(element.shadowRoot?.querySelectorAll('.description') ?? [])];
+      expect(descriptions.map((d) => d.textContent?.trim())).toEqual(['Translated', 'Translated']);
+    });
+
+    it('should pay once for a warning two cards show, and leave no timer behind', async () => {
+      hass.states['binary_sensor.nina_warnung_1'] = {
+        state: 'on',
+        attributes: { headline: 'Sturm', description: 'Text', severity: 'Severe', start: hoursFromNow(-1) },
+      };
+      const callService = vi.fn().mockResolvedValue({ response: { data: { headline: 'Storm' } } });
+      hass.callService = callService as never;
+
+      const second = document.createElement('nina-dwd-card') as NinaDwdCard;
+      document.body.appendChild(second);
+      for (const card of [element, second]) {
+        card.hass = hass;
+        card.setConfig({ ...config, enable_translation: true });
+      }
+      await element.updateComplete;
+      await second.updateComplete;
+      await vi.advanceTimersByTimeAsync(1500);
+
+      expect(callService).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      for (const card of [element, second]) {
+        expect(card.shadowRoot?.querySelector('.headline')?.textContent?.trim()).toBe('Storm');
+      }
+      second.remove();
     });
 
     // Each card used to keep its own copy and write it whole, so the last write dropped the other card's.
@@ -3401,7 +3407,7 @@ describe('NinaDwdCard', () => {
 
     it('should translate a warning only once its details have arrived', async () => {
       callService.mockImplementation(async (domain: string) =>
-        domain === 'nina' ? answer({ [SLOT]: details() }) : { result: '{}' },
+        domain === 'nina' ? answer({ [SLOT]: details() }) : { response: { data: '{}' } },
       );
 
       await mount({ ...NINA_ONLY, enable_translation: true, translation_target: 'English' });
