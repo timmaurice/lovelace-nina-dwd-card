@@ -43,6 +43,16 @@ const createMockHass = (): HomeAssistant =>
     },
   }) as unknown as HomeAssistant;
 
+/** Quiet sources: every configured one can be read and none holds a warning. */
+const addQuietSources = (hass: HomeAssistant): void => {
+  hass.states['binary_sensor.nina_warnung_1'] = { state: 'off', attributes: {} };
+  for (const kind of ['current', 'advance']) {
+    const id = `sensor.berlin_${kind}_warning_level`;
+    hass.entities[id] = { entity_id: id, device_id: 'mock-dwd-device' };
+    hass.states[id] = { state: '0', attributes: { warning_count: 0 } };
+  }
+};
+
 /** A timestamp relative to now, for warnings that must not count as expired. */
 const hoursFromNow = (hours: number): string => new Date(Date.now() + hours * 3_600_000).toISOString();
 
@@ -1224,6 +1234,76 @@ describe('NinaDwdCard', () => {
       // Should show start of first (17:00) and end of both (09:00)
       // Note: Implementation specific time format check might optionally go here if needed,
       // but count check verifies basic deduplication.
+    });
+
+    describe('DWD warnings with the same text', () => {
+      const frost = (sensor: 'current' | 'advance', windows: [number, number][]) => {
+        hass.states[`sensor.berlin_${sensor}_warning_level`] = {
+          state: '1',
+          attributes: Object.fromEntries(
+            windows.flatMap(([start, end], i) => [
+              [`warning_${i + 1}_headline`, 'Amtliche WARNUNG vor FROST'],
+              [`warning_${i + 1}_description`, 'Es tritt mäßiger Frost auf.'],
+              [`warning_${i + 1}_level`, 1],
+              [`warning_${i + 1}_type`, 22],
+              [`warning_${i + 1}_start`, hoursFromNow(start)],
+              [`warning_${i + 1}_end`, hoursFromNow(end)],
+            ]),
+          ),
+        };
+      };
+      const render = async (): Promise<DwdWarning[]> => {
+        element.hass = hass;
+        element.setConfig(config);
+        await element.updateComplete;
+        const card = element as unknown as {
+          _collectWarnings(): Record<'dwdCurrentWarnings' | 'dwdAdvanceWarnings', DwdWarning[]>;
+          _processWarnings(warnings: DwdWarning[]): DwdWarning[];
+        };
+        const { dwdCurrentWarnings, dwdAdvanceWarnings } = card._collectWarnings();
+        const shown = card._processWarnings([...dwdCurrentWarnings, ...dwdAdvanceWarnings]);
+        expect(element.shadowRoot?.querySelectorAll('.warning')).toHaveLength(shown.length);
+        return shown;
+      };
+
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        addQuietSources(hass);
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('should stay two warnings when their times are apart', async () => {
+        frost('current', [[-1, 10]]);
+        frost('advance', [[23, 34]]);
+
+        const warnings = await render();
+
+        expect(warnings.map((w) => [w.start, w.end])).toEqual([
+          [hoursFromNow(-1), hoursFromNow(10)],
+          [hoursFromNow(23), hoursFromNow(34)],
+        ]);
+      });
+
+      it.each<[string, [number, number][], [number, number][]]>([
+        ['touch', [[-1, 10]], [[10, 20]]],
+        ['overlap', [[-1, 12]], [[10, 20]]],
+        // The two current ones only touch once the advance one stands between them.
+        [
+          'are bridged by a third',
+          [
+            [-1, 5],
+            [10, 20],
+          ],
+          [[5, 10]],
+        ],
+      ])('should be one warning when their times %s', async (_, current, advance) => {
+        frost('current', current);
+        frost('advance', advance);
+
+        expect((await render()).map((w) => [w.start, w.end])).toEqual([[hoursFromNow(-1), hoursFromNow(20)]]);
+      });
     });
 
     it('should show the later end time when NINA and DWD warnings are merged', async () => {

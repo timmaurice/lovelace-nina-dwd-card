@@ -326,8 +326,8 @@ export class NinaDwdCard extends LitElement {
     const firstDwdIndex = warnings.findIndex((w) => 'level' in w);
 
     return html`${warnings.map((warning, index) => {
-      const key = this._getWarningKey(warning);
-      const translation = this._translations[key];
+      const translation = this._translations[this._getWarningKey(warning)];
+      const seenKey = this._getSeenKey(warning);
       // A warning is not guaranteed to carry a headline or a description, and a
       // single incomplete one must not throw and take every other warning with it.
       const description = translation?.description || warning.description || '';
@@ -338,12 +338,11 @@ export class NinaDwdCard extends LitElement {
       let isTruncated = false;
       if (this._config.description_max_length && processedDescription.length > this._config.description_max_length) {
         isTruncated = true;
-        if (!this._expandedWarnings.has(key)) {
+        if (!this._expandedWarnings.has(seenKey)) {
           processedDescription = `${processedDescription.substring(0, this._config.description_max_length)}...`;
         }
       }
 
-      const seenKey = this._getSeenKey(warning);
       if (this._seen.has(seenKey)) {
         return html`
           ${index > 0 ? html`<hr />` : ''}
@@ -405,11 +404,11 @@ export class NinaDwdCard extends LitElement {
                     <button
                       type="button"
                       class="expand-button"
-                      aria-expanded=${this._expandedWarnings.has(key) ? 'true' : 'false'}
-                      @click=${() => this._toggleExpand(key)}
+                      aria-expanded=${this._expandedWarnings.has(seenKey) ? 'true' : 'false'}
+                      @click=${() => this._toggleExpand(seenKey)}
                     >
                       ${
-                        this._expandedWarnings.has(key)
+                        this._expandedWarnings.has(seenKey)
                           ? localize(this.hass, 'card.show_less')
                           : localize(this.hass, 'card.show_more')
                       }
@@ -1320,121 +1319,74 @@ export class NinaDwdCard extends LitElement {
       deduplicatedWarnings.get(key)!.push(warning);
     }
 
-    const processedWarnings: (NinaWarning | DwdWarning)[] = [];
+    const startOf = (w: NinaWarning | DwdWarning): number => new Date(w.start).getTime() || 0;
+    const isDwd = (w: NinaWarning | DwdWarning): boolean => 'event' in w || ('level' in w && w.level !== undefined);
 
-    // Process each group
-    for (const group of deduplicatedWarnings.values()) {
-      // If only one warning in group, just use it
-      if (group.length === 1) {
-        processedWarnings.push(group[0]);
-        continue;
+    const normalize = (str: string | undefined | null): string => {
+      return (str || '')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/[·•.]/g, '')
+        .replace(/;/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+    };
+
+    // DWD reuses its texts: frost tonight and frost tomorrow night read the same. Only windows that
+    // overlap or touch are one warning. A missing end is an open one.
+    const isSameWarning = (a: NinaWarning | DwdWarning, b: NinaWarning | DwdWarning): boolean =>
+      normalize(a.description) === normalize(b.description) &&
+      (!!this._config.hide_instructions || normalize(a.instruction) === normalize(b.instruction)) &&
+      startOf(a) <= (getWarningEndTime(b) ?? Infinity) &&
+      startOf(b) <= (getWarningEndTime(a) ?? Infinity);
+
+    // Warnings merged into one entry can originate from different NINA areas.
+    const mergeAreas = (target: NinaWarning | DwdWarning, source: NinaWarning | DwdWarning): void => {
+      const sourceAreas = 'areas' in source ? source.areas : undefined;
+      if (!sourceAreas?.length) return;
+      const targetAreas = ('areas' in target ? target.areas : undefined) || [];
+      (target as NinaWarning).areas = [...targetAreas, ...sourceAreas.filter((a) => !targetAreas.includes(a))];
+      (target as NinaWarning).areaDevices = {
+        ...(source as NinaWarning).areaDevices,
+        ...(target as NinaWarning).areaDevices,
+      };
+    };
+
+    /** Widens `existing` to the earliest start and the latest end of both. */
+    const mergeInto = (existing: NinaWarning | DwdWarning, warning: NinaWarning | DwdWarning): void => {
+      const first = !existing.start || (warning.start && startOf(warning) < startOf(existing)) ? warning : existing;
+      const last = (getWarningEndTime(warning) ?? 0) > (getWarningEndTime(existing) ?? 0) ? warning : existing;
+      const start = first.start;
+      const end = 'expires' in last ? last.expires : last.end;
+
+      mergeAreas(existing, warning);
+      if (!isDwd(existing) && isDwd(warning)) {
+        // The DWD fields win, for the icon. What only NINA has (sender, link, areas) stays.
+        const { areas, areaDevices } = existing as NinaWarning;
+        Object.assign(existing, warning, { areas, areaDevices });
       }
 
-      // If multiple, try to merge identical content
-      // We need to compare description and instruction
-      // We can use a simple O(N^2) approach or sort/map. Given small N usually, simple loop is fine.
-      const mergedInGroup: (NinaWarning | DwdWarning)[] = [];
+      existing.start = start;
+      // A merged entry can carry both `expires` (NINA) and `end` (DWD); keep them in sync.
+      if (end && 'expires' in existing) existing.expires = end;
+      if (end && ('end' in existing || !('expires' in existing))) (existing as DwdWarning).end = end;
+    };
 
-      // Warnings merged into one entry can originate from different NINA areas.
-      const mergeAreas = (target: NinaWarning | DwdWarning, source: NinaWarning | DwdWarning): void => {
-        const sourceAreas = 'areas' in source ? source.areas : undefined;
-        if (!sourceAreas?.length) return;
-        const targetAreas = ('areas' in target ? target.areas : undefined) || [];
-        (target as NinaWarning).areas = [...targetAreas, ...sourceAreas.filter((a) => !targetAreas.includes(a))];
-        (target as NinaWarning).areaDevices = {
-          ...(source as NinaWarning).areaDevices,
-          ...(target as NinaWarning).areaDevices,
-        };
-      };
-
-      const getEndValue = (w: NinaWarning | DwdWarning): string | undefined =>
-        'expires' in w ? w.expires : (w as DwdWarning).end;
-      const getEndTime = (w: NinaWarning | DwdWarning): number => {
-        const value = getEndValue(w);
-        return value ? new Date(value).getTime() : 0;
-      };
-      // A merged object can carry both `expires` (NINA) and `end` (DWD); keep them in sync.
-      const setEnd = (target: NinaWarning | DwdWarning, value: string | undefined): void => {
-        if (!value) return;
-        if ('expires' in target) (target as NinaWarning).expires = value;
-        if ('end' in target || !('expires' in target)) (target as DwdWarning).end = value;
-      };
-
-      const normalize = (str: string | undefined | null): string => {
-        return (str || '')
-          .replace(/<[^>]*>/g, ' ')
-          .replace(/[·•.]/g, '')
-          .replace(/;/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .toLowerCase();
-      };
-
+    const mergeSame = (group: (NinaWarning | DwdWarning)[]): (NinaWarning | DwdWarning)[] => {
+      const merged: (NinaWarning | DwdWarning)[] = [];
       for (const warning of group) {
-        let merged = false;
-        for (const existing of mergedInGroup) {
-          // Check if content matches
-          const descriptionMatch = normalize(warning.description) === normalize(existing.description);
-          const instructionMatch =
-            this._config.hide_instructions || normalize(warning.instruction) === normalize(existing.instruction);
-
-          if (descriptionMatch && instructionMatch) {
-            // MERGE
-            // Check if one is DWD and the other is NINA. Prefer DWD to keep icons.
-            const isDwd = (w: NinaWarning | DwdWarning) => 'event' in w || ('level' in w && w.level !== undefined);
-
-            // If existing is NINA and new is DWD, swap them so we keep DWD as base
-            if (!isDwd(existing) && isDwd(warning)) {
-              // Swap content of existing with warning
-              const tempStart = existing.start;
-              const tempEnd = 'expires' in existing ? (existing as NinaWarning).expires : (existing as DwdWarning).end;
-
-              // Copy properties from DWD warning to existing object (effectively morphing it)
-              Object.assign(existing, warning);
-
-              // Restore/Merge times
-              const existingStartMs = tempStart ? new Date(tempStart).getTime() : 0;
-              const newStartMs = warning.start ? new Date(warning.start).getTime() : 0;
-              if (existingStartMs < newStartMs && tempStart) {
-                existing.start = tempStart;
-              }
-
-              // Object.assign left the NINA `expires` next to the DWD `end`, and formatTime
-              // prefers `expires`. Write the latest end time to every end field.
-              const newEndMs = getEndTime(warning);
-              const originalEndMs = tempEnd ? new Date(tempEnd).getTime() : 0;
-              setEnd(existing, originalEndMs > newEndMs && tempEnd ? tempEnd : getEndValue(warning));
-            } else {
-              // Normal merge (existing is base)
-              // Update start time to be the earliest
-              const existingStart = existing.start ? new Date(existing.start).getTime() : 0;
-              const newStart = warning.start ? new Date(warning.start).getTime() : 0;
-              if (newStart < existingStart) {
-                existing.start = warning.start;
-              }
-
-              // Update end/expires time to be the latest
-              if (getEndTime(warning) > getEndTime(existing)) {
-                setEnd(existing, getEndValue(warning));
-              }
-            }
-
-            mergeAreas(existing, warning);
-
-            merged = true;
-            break;
-          }
-        }
-        if (!merged) {
-          mergedInGroup.push({ ...warning }); // Clone to avoid mutating original if needed, though we mutate the clone above
-        }
+        const existing = merged.find((other) => isSameWarning(other, warning));
+        if (existing) mergeInto(existing, warning);
+        else merged.push({ ...warning });
       }
-      processedWarnings.push(...mergedInGroup);
-    }
+      // A merge can close the gap between two entries that did not touch before.
+      return merged.length < group.length ? mergeSame(merged) : merged;
+    };
+
+    const processedWarnings = [...deduplicatedWarnings.values()].flatMap(mergeSame);
 
     const bySeverity = (a: NinaWarning | DwdWarning, b: NinaWarning | DwdWarning): number =>
       this._getSeverityScore(b) - this._getSeverityScore(a);
-    const startOf = (w: NinaWarning | DwdWarning): number => new Date(w.start).getTime() || 0;
     const newest = this._config.sort_by === 'newest';
     // Severity decides which warnings make the max_warnings cut (ties: newest first); sort_by only orders the kept ones.
     let processed = processedWarnings
