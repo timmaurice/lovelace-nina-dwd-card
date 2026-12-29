@@ -736,8 +736,15 @@ export class NinaDwdCard extends LitElement {
           )
         : unexpired(warnings);
 
+    const ninaWarnings = this._getNinaWarnings().filter((warning) => {
+      if (this._config.ignore_nina_dwd !== true) return true;
+      const sender = warning.sender.trim().toLowerCase();
+      // Keep unknown senders and civil protection warnings; never filter by headline.
+      return sender !== 'deutscher wetterdienst' && sender !== 'dwd';
+    });
+
     return {
-      ninaWarnings: visible(this._getNinaWarnings()),
+      ninaWarnings: visible(ninaWarnings),
       dwdCurrentWarnings: visible(this._getDwdWarnings(dwd.current)),
       dwdAdvanceWarnings: visible(this._getDwdWarnings(dwd.advance)),
       sourceMissing: this._isSourceMissing(Object.values(dwd)),
