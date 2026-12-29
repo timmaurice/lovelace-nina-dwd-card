@@ -1075,6 +1075,61 @@ describe('NinaDwdCard', () => {
       expect(warnings?.length).toBe(2);
     });
 
+    describe('ignore_nina_dwd', () => {
+      beforeEach(() => {
+        const start = new Date().toISOString();
+        hass.states['binary_sensor.nina_warnung_1'] = {
+          state: 'on',
+          attributes: { headline: 'Coastal storm', sender: 'Deutscher Wetterdienst', severity: 'Extreme', start },
+        };
+        hass.states['binary_sensor.nina_warnung_2'] = {
+          state: 'on',
+          attributes: { headline: 'Other storm', sender: ' DWD ', severity: 'Severe', start },
+        };
+        hass.states['binary_sensor.nina_warnung_3'] = {
+          state: 'on',
+          attributes: { headline: 'Amtliche Warnung vor Bombenfund', sender: 'Feuerwehr', severity: 'Extreme', start },
+        };
+        hass.states['binary_sensor.nina_warnung_4'] = {
+          state: 'on',
+          attributes: { headline: 'Unknown sender', severity: 'Severe', start },
+        };
+        hass.entities['sensor.berlin_current_warning_level'] = { device_id: 'mock-dwd-device' };
+        hass.states['sensor.berlin_current_warning_level'] = {
+          state: '1',
+          attributes: { warning_1_headline: 'Local storm', warning_1_level: 3, warning_1_start: start },
+        };
+      });
+
+      const renderedHeadlines = () =>
+        Array.from(element.shadowRoot?.querySelectorAll('.headline') || []).map((el) => el.textContent?.trim());
+
+      it('keeps NINA DWD warnings by default and when explicitly disabled', async () => {
+        element.hass = hass;
+        element.setConfig(config);
+        await element.updateComplete;
+        expect(renderedHeadlines()).toContain('Coastal storm');
+        expect(renderedHeadlines()).toContain('Other storm');
+
+        element.setConfig({ ...config, ignore_nina_dwd: false });
+        await element.updateComplete;
+        expect(renderedHeadlines()).toContain('Coastal storm');
+      });
+
+      it('hides only DWD relays, keeping local weather, civil warnings and unknown senders', async () => {
+        element.hass = hass;
+        element.setConfig({ ...config, ignore_nina_dwd: true });
+        await element.updateComplete;
+
+        const headlines = renderedHeadlines();
+        expect(headlines).not.toContain('Coastal storm');
+        expect(headlines).not.toContain('Other storm');
+        expect(headlines).toContain('Amtliche Warnung vor Bombenfund');
+        expect(headlines).toContain('Unknown sender');
+        expect(headlines).toContain('Local storm');
+      });
+    });
+
     it('should deduplicate identical warnings, prioritizing NINA', async () => {
       const startTime = new Date().toISOString();
       // NINA warning
