@@ -111,7 +111,7 @@ You can now add the card to your dashboard.
 | `show_map_without_warnings` | boolean        | `false`      | Shows the map even when there are no warnings. Only works when `dwd_map_position` is `above` or `below`.                    |
 | `hide_on_level_below`       | number         | `(none)`     | Filters out warnings that are below the selected severity threshold (e.g., 2 for Moderate).                                 |
 | `hide_headlines_containing` | list           | `(none)`     | Hides warnings whose headline contains one of these fragments (case-insensitive), e.g. `Hitze`.                             |
-| `ignore_nina_dwd`           | boolean        | `false`      | Hides DWD weather warnings relayed by NINA (sender `Deutscher Wetterdienst` or `DWD`). Local DWD warnings are retained. |
+| `ignore_nina_dwd`           | boolean        | `false`      | Hides DWD warnings relayed by NINA (sender `Deutscher Wetterdienst` or `DWD`); local DWD warnings are kept.                 |
 | `show_nina_area`            | boolean        | `false`      | Shows the NINA warning area(s) of a warning. For admins each area links to its NINA device.                                 |
 | `hide_description`          | boolean        | `false`      | Hides the warning text. A warning without a headline still shows the start of its text as the headline.                     |
 | `hide_instructions`         | boolean        | `false`      | Hides the recommended actions ("Handlungsempfehlungen") for each warning.                                                   |
