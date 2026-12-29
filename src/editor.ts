@@ -125,6 +125,10 @@ const SCHEMA = [
         selector: { boolean: {} },
       },
       {
+        name: 'ignore_nina_dwd',
+        selector: { boolean: {} },
+      },
+      {
         name: 'hide_expired',
         selector: { boolean: {} },
       },
