@@ -96,6 +96,8 @@ export interface NinaDwdCardConfig extends LovelaceCardConfig {
   /** `severity` (default) puts the most severe warning first, `newest` the one that started last. */
   sort_by?: 'severity' | 'newest';
   hide_headlines_containing?: string[];
+  /** Hides DWD weather warnings relayed by NINA, not the local DWD source. Defaults to false. */
+  ignore_nina_dwd?: boolean;
   /** Hides warnings whose end time has passed. Defaults to true. */
   hide_expired?: boolean;
   theme_mode?: 'auto' | 'light' | 'dark';
