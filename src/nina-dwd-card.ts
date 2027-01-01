@@ -740,7 +740,8 @@ export class NinaDwdCard extends LitElement {
       if (this._config.ignore_nina_dwd !== true) return true;
       const sender = warning.sender.trim().toLowerCase();
       // Keep unknown senders and civil protection warnings; never filter by headline.
-      return sender !== 'deutscher wetterdienst' && sender !== 'dwd';
+      // The id catches a warning whose sender is missing, e.g. before its details have loaded.
+      return sender !== 'deutscher wetterdienst' && sender !== 'dwd' && !warning.warning_id?.startsWith('dwd.');
     });
 
     return {
