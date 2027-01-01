@@ -26,7 +26,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@playwright/test": "^1.66.0",
+    "@playwright/test": "^1.66.1",
     "@rollup/plugin-json": "^6.2.0",
     "@rollup/plugin-node-resolve": "^16.1.0",
     "@rollup/plugin-terser": "^1.1.0",
@@ -36,7 +36,7 @@
     "eslint-config-prettier": "^10.2.0",
     "eslint-plugin-lit": "^2.4.0",
     "eslint-plugin-wc": "^3.1.1",
-    "globals": "^17.15.0",
+    "globals": "^17.15.1",
     "jsdom": "^31.3.0",
     "lit": "^3.3.3",
     "prettier": "^3.10.3",
@@ -44,7 +44,7 @@
     "rollup-plugin-lit-css": "^6.0.3",
     "sass": "^1.109.0",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.76.0",
+    "typescript-eslint": "^8.77.0",
     "vitest": "^5.1.2"
   },
   "dependencies": {
