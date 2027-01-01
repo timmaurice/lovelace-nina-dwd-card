@@ -1128,6 +1128,25 @@ describe('NinaDwdCard', () => {
         expect(headlines).toContain('Unknown sender');
         expect(headlines).toContain('Local storm');
       });
+
+      it('recognises a DWD relay by its id while the sender is missing', async () => {
+        const start = new Date().toISOString();
+        hass.states['binary_sensor.nina_warnung_1'] = {
+          state: 'on',
+          attributes: { id: 'dwd.2.49.0.0.276.0.DWD.PVW.1.MUL', headline: 'Coastal storm', start },
+        };
+        hass.states['binary_sensor.nina_warnung_4'] = {
+          state: 'on',
+          attributes: { id: 'lhp.LHP.SH.sh1', headline: 'Unknown sender', start },
+        };
+        element.hass = hass;
+        element.setConfig({ ...config, ignore_nina_dwd: true });
+        await element.updateComplete;
+
+        const headlines = renderedHeadlines();
+        expect(headlines).not.toContain('Coastal storm');
+        expect(headlines).toContain('Unknown sender');
+      });
     });
 
     it('should deduplicate identical warnings, prioritizing NINA', async () => {
